@@ -12,9 +12,6 @@ from core.url_resolver import is_youtube_url
 VIDEO_FORMAT_COMPAT = "bestvideo+bestaudio/best"
 # Best-effort max quality: any codec pair, prefer pure best streams.
 VIDEO_FORMAT_BEST = "bv*+ba/b"
-VIDEO_CLIENTS_COMPAT = ["android", "web"]
-# Prefer clients that often expose higher ladders before android-only sets.
-VIDEO_CLIENTS_BEST = ["web", "web_safari", "tv", "android"]
 
 # Audio-only presets
 AUDIO_FORMAT_COMPAT = "bestaudio/best"
@@ -49,17 +46,9 @@ class Downloader:
         return "mkv" if best_quality else "mp4"
 
     @staticmethod
-    def video_player_clients(best_quality=False):
-        return list(VIDEO_CLIENTS_BEST if best_quality else VIDEO_CLIENTS_COMPAT)
-
-    @staticmethod
     def audio_format_spec(best_quality=False):
         """bestaudio/best (compat) vs ba/b (prefer pure best audio stream)."""
         return AUDIO_FORMAT_BEST if best_quality else AUDIO_FORMAT_COMPAT
-
-    @staticmethod
-    def audio_player_clients(best_quality=False):
-        return list(VIDEO_CLIENTS_BEST if best_quality else VIDEO_CLIENTS_COMPAT)
 
     @staticmethod
     def audio_format_sort(best_quality=False):
@@ -70,19 +59,8 @@ class Downloader:
 
     @staticmethod
     def uses_youtube_extractor(url: str) -> bool:
-        """True when yt-dlp should receive YouTube-only extractor_args."""
+        """Identify YouTube URLs for site-specific error handling."""
         return is_youtube_url(url or "")
-
-    @staticmethod
-    def youtube_extractor_args(url: str, clients: list) -> Optional[dict]:
-        """
-        Return extractor_args only for YouTube hosts.
-
-        Non-YouTube sites (Vimeo, etc.) must not receive youtube:player_client.
-        """
-        if not Downloader.uses_youtube_extractor(url):
-            return None
-        return {"youtube": {"player_client": list(clients)}}
 
     @staticmethod
     def resolve_source_site(info: Optional[dict], url: str = "") -> str:
@@ -115,6 +93,21 @@ class Downloader:
             "Site pode não ser suportado, exigir cookies ou estar indisponível."
         )
 
+    def _download_info(self, url, opts):
+        # Let yt-dlp select clients according to the session and runtime.
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                return ydl.extract_info(url, download=True)
+        except yt_dlp.utils.DownloadError as exc:
+            if not (opts.get("cookiefile") and self.uses_youtube_extractor(url)
+                    and "the page needs to be reloaded" in str(exc).lower()):
+                raise
+
+        self._log("⚠️ YouTube pediu recarga. Tentando uma vez sem cookies.")
+        anonymous = {k: v for k, v in opts.items() if k != "cookiefile"}
+        with yt_dlp.YoutubeDL(anonymous) as ydl:
+            return ydl.extract_info(url, download=True)
+
     def download_audio(
         self,
         url,
@@ -128,7 +121,7 @@ class Downloader:
         Download audio and produce a Whisper-ready WAV (16 kHz mono via later normalize).
 
         best_quality=True:
-          - prefer ba/b + better YouTube clients + format_sort abr/asr
+          - prefer ba/b + format_sort abr/asr
           - keep original high-quality file when keep_archive=True
           - convert a copy to WAV for transcription
         best_quality=False:
@@ -142,9 +135,7 @@ class Downloader:
         self.last_archive_audio_path = None
 
         fmt = self.audio_format_spec(best_quality)
-        clients = self.audio_player_clients(best_quality)
         sort = self.audio_format_sort(best_quality)
-        yt_args = self.youtube_extractor_args(url, clients)
 
         ydl_opts = cast(Any, {
             "format": fmt,
@@ -157,17 +148,11 @@ class Downloader:
             "http_headers": self._common_http_headers(),
             "encoding": "utf-8",
         })
-        if yt_args is not None:
-            ydl_opts["extractor_args"] = yt_args
         if sort:
             ydl_opts["format_sort"] = sort
 
         if best_quality:
-            site_note = (
-                f"clients={','.join(clients)}"
-                if yt_args is not None
-                else "multi-site genérico (sem player_client YouTube)"
-            )
+            site_note = "clientes automáticos do yt-dlp"
             self._log(
                 f"🎧 Download de áudio em máxima qualidade "
                 f"(format={fmt}, {site_note}, keep_archive={keep_archive})"
@@ -187,61 +172,60 @@ class Downloader:
             ydl_opts["cookiefile"] = str(cookies_path)
 
         try:
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                info = ydl.extract_info(url, download=True)
-                video_id = info.get("id") or info.get("display_id") or "audio"
+            info = self._download_info(url, ydl_opts)
+            video_id = info.get("id") or info.get("display_id") or "audio"
 
-                if not best_quality:
-                    arquivo_wav = output_dir / f"{video_id}.wav"
-                    if arquivo_wav.exists():
-                        return str(arquivo_wav), info
-                    arquivos = list(output_dir.glob("*.wav"))
-                    if arquivos:
-                        return str(max(arquivos, key=os.path.getctime)), info
-                    return None, None
+            if not best_quality:
+                arquivo_wav = output_dir / f"{video_id}.wav"
+                if arquivo_wav.exists():
+                    return str(arquivo_wav), info
+                arquivos = list(output_dir.glob("*.wav"))
+                if arquivos:
+                    return str(max(arquivos, key=os.path.getctime)), info
+                return None, None
 
-                # Best-quality path: locate original, convert to WAV, optional archive.
-                source = self._find_downloaded_audio_source(output_dir, video_id)
-                if not source:
-                    self.last_error = "Arquivo de audio de alta qualidade nao encontrado apos download"
-                    self._log(f"❌ {self.last_error}")
-                    return None, None
+            # Best-quality path: locate original, convert to WAV, optional archive.
+            source = self._find_downloaded_audio_source(output_dir, video_id)
+            if not source:
+                self.last_error = "Arquivo de audio de alta qualidade nao encontrado apos download"
+                self._log(f"❌ {self.last_error}")
+                return None, None
 
-                source_path = Path(source)
-                # If yt-dlp already produced wav (rare), use it
-                if source_path.suffix.lower() == ".wav":
-                    wav_path = str(source_path)
-                    if keep_archive:
-                        self.last_archive_audio_path = wav_path
-                    return wav_path, info
-
-                audio_processor = AudioProcessor(
-                    ffmpeg_path=ffmpeg_path or "ffmpeg",
-                    logger=self.logger,
-                    progress_callback=self.progress_callback,
-                )
-                wav_path = audio_processor.convert_to_wav(
-                    str(source_path),
-                    str(output_dir),
-                    video_id,
-                    status_message="Convertendo audio HQ para WAV (Whisper)...",
-                )
-                if not wav_path:
-                    self.last_error = audio_processor.last_error or "Falha ao converter audio HQ para WAV"
-                    self._log(f"❌ {self.last_error}")
-                    return None, None
-
+            source_path = Path(source)
+            # If yt-dlp already produced wav (rare), use it
+            if source_path.suffix.lower() == ".wav":
+                wav_path = str(source_path)
                 if keep_archive:
-                    self.last_archive_audio_path = str(source_path)
-                    self._log(f"💾 Audio de alta qualidade preservado: {source_path.name}")
-                else:
-                    try:
-                        if source_path.exists() and source_path.resolve() != Path(wav_path).resolve():
-                            source_path.unlink()
-                    except Exception:
-                        pass
+                    self.last_archive_audio_path = wav_path
+                return wav_path, info
 
-                return str(wav_path), info
+            audio_processor = AudioProcessor(
+                ffmpeg_path=ffmpeg_path or "ffmpeg",
+                logger=self.logger,
+                progress_callback=self.progress_callback,
+            )
+            wav_path = audio_processor.convert_to_wav(
+                str(source_path),
+                str(output_dir),
+                video_id,
+                status_message="Convertendo audio HQ para WAV (Whisper)...",
+            )
+            if not wav_path:
+                self.last_error = audio_processor.last_error or "Falha ao converter audio HQ para WAV"
+                self._log(f"❌ {self.last_error}")
+                return None, None
+
+            if keep_archive:
+                self.last_archive_audio_path = str(source_path)
+                self._log(f"💾 Audio de alta qualidade preservado: {source_path.name}")
+            else:
+                try:
+                    if source_path.exists() and source_path.resolve() != Path(wav_path).resolve():
+                        source_path.unlink()
+                except Exception:
+                    pass
+
+            return str(wav_path), info
 
         except Exception as exc:
             self.last_error = self._format_download_error(url, exc)
@@ -278,15 +262,9 @@ class Downloader:
 
         fmt = self.video_format_spec(best_quality)
         merge_fmt = self.video_merge_format(best_quality)
-        clients = self.video_player_clients(best_quality)
-        yt_args = self.youtube_extractor_args(url, clients)
 
         if best_quality:
-            site_note = (
-                f"clients={','.join(clients)}"
-                if yt_args is not None
-                else "multi-site genérico (sem player_client YouTube)"
-            )
+            site_note = "clientes automáticos do yt-dlp"
             self._log(
                 f"📥 Download de vídeo em máxima qualidade "
                 f"(format={fmt}, merge={merge_fmt}, {site_note})"
@@ -304,8 +282,6 @@ class Downloader:
             "http_headers": self._common_http_headers(),
             "encoding": "utf-8",
         })
-        if yt_args is not None:
-            ydl_opts["extractor_args"] = yt_args
 
         if cookies_path and os.path.exists(cookies_path):
             ydl_opts["cookiefile"] = str(cookies_path)
@@ -313,13 +289,12 @@ class Downloader:
 
         try:
             self.last_error = None
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                info = ydl.extract_info(url, download=True)
-                video_id = info.get("id") or info.get("display_id") or "video"
+            info = self._download_info(url, ydl_opts)
+            video_id = info.get("id") or info.get("display_id") or "video"
 
-                found = self._find_downloaded_video(output_dir, video_id)
-                if found:
-                    return found, info
+            found = self._find_downloaded_video(output_dir, video_id)
+            if found:
+                return found, info
 
             return None, None
         except Exception as exc:

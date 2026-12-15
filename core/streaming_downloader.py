@@ -45,7 +45,7 @@ class StreamingDownloader:
             output_dir: Diretório de saída
             ffmpeg_path: Caminho para FFmpeg
             cookies_path: Caminho para arquivo de cookies (opcional)
-            best_quality: usar format/clients de máxima qualidade de áudio
+            best_quality: usar formato de máxima qualidade de áudio
             
         Returns:
             Tuple (caminho_wav, info_dict) ou (None, None) em caso de erro
@@ -328,8 +328,6 @@ class StreamingDownloader:
             cmd = [python_exe, "-m", "yt_dlp"]
         
         fmt = Downloader.audio_format_spec(best_quality)
-        clients = Downloader.audio_player_clients(best_quality)
-        clients_csv = ",".join(clients)
 
         # Adicionar argumentos
         cmd.extend([
@@ -342,11 +340,6 @@ class StreamingDownloader:
             "--extractor-retries", "3",
             "--fragment-retries", "3",
         ])
-        # YouTube-only extractor args (multi-site must not get youtube:player_client)
-        if Downloader.uses_youtube_extractor(url):
-            cmd.extend([
-                "--extractor-args", f"youtube:player_client={clients_csv}",
-            ])
         if best_quality:
             # Prefer higher bitrate / sample rate when available
             cmd.extend(["-S", "abr,asr"])

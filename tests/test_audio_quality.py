@@ -6,8 +6,6 @@ from core.downloader import (
     Downloader,
     AUDIO_FORMAT_BEST,
     AUDIO_FORMAT_COMPAT,
-    VIDEO_CLIENTS_BEST,
-    VIDEO_CLIENTS_COMPAT,
 )
 
 
@@ -18,9 +16,7 @@ def test_audio_format_spec_compat_vs_best():
     assert Downloader.audio_format_spec(True) == "ba/b"
 
 
-def test_audio_player_clients_and_sort():
-    assert Downloader.audio_player_clients(False) == VIDEO_CLIENTS_COMPAT
-    assert Downloader.audio_player_clients(True) == VIDEO_CLIENTS_BEST
+def test_audio_format_sort():
     assert Downloader.audio_format_sort(False) is None
     assert Downloader.audio_format_sort(True) == ["abr", "asr"]
 
@@ -55,7 +51,7 @@ def test_download_audio_compat_uses_wav_postprocessor(monkeypatch, tmp_path):
     assert captured["opts"]["format"] == AUDIO_FORMAT_COMPAT
     assert captured["opts"]["postprocessors"]
     assert captured["opts"]["postprocessors"][0]["preferredcodec"] == "wav"
-    assert captured["opts"]["extractor_args"]["youtube"]["player_client"] == VIDEO_CLIENTS_COMPAT
+    assert "extractor_args" not in captured["opts"]
 
 
 def test_download_audio_best_converts_to_wav_and_keeps_archive(monkeypatch, tmp_path):
@@ -100,7 +96,7 @@ def test_download_audio_best_converts_to_wav_and_keeps_archive(monkeypatch, tmp_
     assert captured["opts"]["format"] == AUDIO_FORMAT_BEST
     assert captured["opts"]["format_sort"] == ["abr", "asr"]
     assert captured["opts"]["postprocessors"] == []
-    assert captured["opts"]["extractor_args"]["youtube"]["player_client"] == VIDEO_CLIENTS_BEST
+    assert "extractor_args" not in captured["opts"]
     assert dl.last_archive_audio_path.endswith("vid.m4a")
     assert Path(dl.last_archive_audio_path).exists()
 
@@ -157,7 +153,7 @@ def test_streaming_ytdlp_command_best_quality():
     assert "--format" in cmd
     idx = cmd.index("--format")
     assert cmd[idx + 1] == AUDIO_FORMAT_BEST
-    assert any("player_client=web" in c for c in cmd)
+    assert "--extractor-args" not in cmd
     assert "-S" in cmd
 
 

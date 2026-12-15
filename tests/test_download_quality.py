@@ -4,8 +4,6 @@ from core.downloader import (
     Downloader,
     VIDEO_FORMAT_BEST,
     VIDEO_FORMAT_COMPAT,
-    VIDEO_CLIENTS_BEST,
-    VIDEO_CLIENTS_COMPAT,
 )
 
 
@@ -19,16 +17,6 @@ def test_video_format_spec_compat_vs_best():
 def test_video_merge_format_mp4_vs_mkv():
     assert Downloader.video_merge_format(False) == "mp4"
     assert Downloader.video_merge_format(True) == "mkv"
-
-
-def test_video_player_clients_prefer_higher_ladders_when_best():
-    compat = Downloader.video_player_clients(False)
-    best = Downloader.video_player_clients(True)
-    assert compat == VIDEO_CLIENTS_COMPAT
-    assert best == VIDEO_CLIENTS_BEST
-    assert "android" in compat
-    assert best[0] in {"web", "web_safari", "tv"}
-    assert "android" in best
 
 
 def test_download_video_passes_best_quality_opts(monkeypatch, tmp_path):
@@ -61,7 +49,7 @@ def test_download_video_passes_best_quality_opts(monkeypatch, tmp_path):
     assert info["id"] == "vid123"
     assert captured["opts"]["format"] == VIDEO_FORMAT_BEST
     assert captured["opts"]["merge_output_format"] == "mkv"
-    assert captured["opts"]["extractor_args"]["youtube"]["player_client"] == VIDEO_CLIENTS_BEST
+    assert "extractor_args" not in captured["opts"]
 
 
 def test_download_video_compat_defaults(monkeypatch, tmp_path):
@@ -92,7 +80,7 @@ def test_download_video_compat_defaults(monkeypatch, tmp_path):
     assert path.endswith("abc.mp4")
     assert captured["opts"]["format"] == VIDEO_FORMAT_COMPAT
     assert captured["opts"]["merge_output_format"] == "mp4"
-    assert captured["opts"]["extractor_args"]["youtube"]["player_client"] == VIDEO_CLIENTS_COMPAT
+    assert "extractor_args" not in captured["opts"]
 
 
 def test_download_audio_format_unchanged_by_best_quality_flag(monkeypatch, tmp_path):

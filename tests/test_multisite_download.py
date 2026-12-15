@@ -1,9 +1,10 @@
-"""Site-aware yt-dlp options: YouTube extractor_args only for YouTube hosts."""
+"""Site-aware yt-dlp options: automatic client selection."""
+
+import pytest
+from yt_dlp.utils import DownloadError
 
 from core.downloader import (
     Downloader,
-    VIDEO_CLIENTS_BEST,
-    VIDEO_CLIENTS_COMPAT,
     VIDEO_FORMAT_BEST,
     AUDIO_FORMAT_COMPAT,
 )
@@ -24,14 +25,6 @@ def test_uses_youtube_extractor_only_for_youtube_hosts():
     assert Downloader.uses_youtube_extractor("") is False
 
 
-def test_youtube_extractor_args_present_only_for_youtube():
-    args = Downloader.youtube_extractor_args(YT_URL, VIDEO_CLIENTS_BEST)
-    assert args == {"youtube": {"player_client": VIDEO_CLIENTS_BEST}}
-
-    assert Downloader.youtube_extractor_args(VIMEO_URL, VIDEO_CLIENTS_BEST) is None
-    assert Downloader.youtube_extractor_args(SOUNDCLOUD_URL, VIDEO_CLIENTS_COMPAT) is None
-
-
 def test_resolve_source_site_prefers_extractor_key():
     assert Downloader.resolve_source_site({"extractor_key": "vimeo"}, VIMEO_URL) == "vimeo"
     assert Downloader.resolve_source_site({"extractor_key": "Youtube"}, YT_URL) == "youtube"
@@ -40,7 +33,7 @@ def test_resolve_source_site_prefers_extractor_key():
     assert Downloader.resolve_source_site(None, "") == "unknown"
 
 
-def test_download_video_youtube_keeps_extractor_args(monkeypatch, tmp_path):
+def test_download_video_youtube_uses_auto_clients(monkeypatch, tmp_path):
     captured = {}
 
     class FakeYDL:
@@ -63,7 +56,7 @@ def test_download_video_youtube_keeps_extractor_args(monkeypatch, tmp_path):
     path, info = Downloader().download_video(YT_URL, str(tmp_path), best_quality=True)
     assert path and path.endswith("vid123.mkv")
     assert captured["opts"]["format"] == VIDEO_FORMAT_BEST
-    assert captured["opts"]["extractor_args"]["youtube"]["player_client"] == VIDEO_CLIENTS_BEST
+    assert "extractor_args" not in captured["opts"]
     assert Downloader.resolve_source_site(info, YT_URL) == "youtube"
 
 
@@ -124,11 +117,11 @@ def test_download_audio_non_youtube_no_youtube_extractor(monkeypatch, tmp_path):
     assert Downloader.resolve_source_site(info, SOUNDCLOUD_URL) == "soundcloud"
 
 
-def test_streaming_command_youtube_has_extractor_args():
+def test_streaming_command_youtube_uses_auto_clients():
     cmd = StreamingDownloader()._build_ytdlp_command(YT_URL, None, best_quality=False)
     joined = " ".join(cmd)
-    assert "--extractor-args" in cmd
-    assert "youtube:player_client=" in joined
+    assert "--extractor-args" not in cmd
+    assert "youtube:player_client=" not in joined
 
 
 def test_streaming_command_vimeo_omits_youtube_extractor_args():
@@ -307,3 +300,27 @@ def test_init_database_normalizes_legacy_youtube_variant(tmp_path, monkeypatch):
     assert rows[0][1] == "youtube"
     assert rows[0][2] == "Canonical"
     Config._instance = None
+
+@pytest.mark.parametrize("url,cookies,error,attempts", [
+    (YT_URL, True, "The page needs to be reloaded.", 2),
+    (YT_URL, False, "The page needs to be reloaded.", 1),
+    (YT_URL, True, "Private video", 1),
+    (VIMEO_URL, True, "The page needs to be reloaded.", 1),
+])
+def test_reload_retry_scope(monkeypatch, url, cookies, error, attempts):
+    from unittest.mock import MagicMock
+
+    factory = MagicMock()
+    monkeypatch.setattr("core.downloader.yt_dlp.YoutubeDL", factory)
+    extract = factory.return_value.__enter__.return_value.extract_info
+    extract.side_effect = DownloadError(error)
+    opts = {"format": "bv*+ba/b"}
+    if cookies:
+        opts["cookiefile"] = "session.txt"
+    with pytest.raises(DownloadError):
+        Downloader()._download_info(url, opts)
+    assert extract.call_count == attempts
+    assert factory.call_args_list[0].args[0] == opts
+    if attempts == 2:
+        assert factory.call_args.args[0] == {"format": "bv*+ba/b"}
+        assert opts["cookiefile"] == "session.txt"
