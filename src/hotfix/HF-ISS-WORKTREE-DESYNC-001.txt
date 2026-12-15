@@ -1,0 +1,13 @@
+HOTFIX: HF-ISS-WORKTREE-DESYNC-001
+Issue: ISS-WORKTREE-DESYNC-001
+Fixes: YT-ASR-CHUNK-HOTFIX-003
+
+Description:
+Restored core/transcriber.py, config.py, gui/tabs/settings_tab.py, core/rag_bridge.py,
+gui/tabs/chat_tab.py, tests/test_rag_bridge.py, and README.md to HEAD (commit 64ebebe),
+recovering the long_audio_threshold_seconds parameter, chunking logic, VAD parameters,
+and default settings. This fixes the unexpected keyword argument regression in
+Transcriber.__init__() when instantiated by core.worker.
+
+Preserved local modifications in gui/app.py and assets/youtube-transcriber.desktop.
+Enforced via LES-0004.
