@@ -61,23 +61,36 @@ class YouTubeTranscriberApp:
         self.root.bind("<Escape>", self._on_escape)
 
     def _set_window_icon(self):
-        """Load assets/icon.png (exported from assets/icon.svg) for the window."""
+        """Load assets/icon*.png for the window (taskbar + titlebar via _NET_WM_ICON)."""
         try:
             from pathlib import Path
 
-            # Prefer project root next to main.py
-            candidates = [
-                Path(__file__).resolve().parents[1] / "assets" / "icon.png",
-                Path(__file__).resolve().parents[1] / "assets" / "icon-256.png",
-                Path(__file__).resolve().parents[1] / "assets" / "icon-128.png",
-            ]
-            for path in candidates:
-                if path.is_file():
-                    img = tk.PhotoImage(file=str(path))
-                    self.root.iconphoto(True, img)
-                    # Keep reference so Tk does not GC the image
-                    self._icon_image = img
-                    return
+            assets = Path(__file__).resolve().parents[1] / "assets"
+            # Smaller sizes first: more reliable for Tk PhotoImage / X11 icon hints.
+            # Load several and pass all to iconphoto so the DE can pick a size.
+            names = (
+                "icon-48.png",
+                "icon-64.png",
+                "icon-128.png",
+                "icon-256.png",
+                "icon.png",
+                "icon-512.png",
+            )
+            images = []
+            for name in names:
+                path = assets / name
+                if not path.is_file():
+                    continue
+                try:
+                    images.append(tk.PhotoImage(file=str(path)))
+                except tk.TclError:
+                    continue
+            if not images:
+                return
+            # Keep references so Tk does not GC the images
+            self._icon_images = images
+            self._icon_image = images[0]
+            self.root.iconphoto(True, *images)
         except Exception:
             pass
 
@@ -572,8 +585,21 @@ class YouTubeTranscriberApp:
             self.root.destroy()
 
 
+# Must match StartupWMClass / Icon desktop id so GNOME/KDE map the open
+# window to the launcher (otherwise dock shows generic gear + name "Tk").
+APP_ID = "youtube-transcriber"
+APP_TITLE = "YouTube Transcriber"
+
+
 def run():
-    root = tk.Tk()
+    # className/baseName set WM_CLASS on X11/XWayland (instance, class).
+    # Without this, Tk defaults to ("tk", "Tk") and the shell ignores the .desktop.
+    root = tk.Tk(className=APP_ID, baseName=APP_ID)
+    try:
+        root.tk.call("tk", "appname", APP_ID)
+    except tk.TclError:
+        pass
+    root.title(APP_TITLE)
     app = YouTubeTranscriberApp(root)
     root.mainloop()
 

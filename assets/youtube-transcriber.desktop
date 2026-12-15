@@ -7,4 +7,4 @@ Icon=youtube-transcriber
 Terminal=false
 Categories=AudioVideo;Utility;
 Keywords=youtube;transcript;whisper;download;
-StartupWMClass=YouTube Transcriber
+StartupWMClass=youtube-transcriber
