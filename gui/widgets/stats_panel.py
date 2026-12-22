@@ -11,39 +11,39 @@ class SystemStatsPanel(ttk.LabelFrame):
     """Painel com estatísticas gerais do sistema e processo"""
     
     def __init__(self, parent):
-        super().__init__(parent, text="📈 Estatísticas Gerais", padding=10)
+        super().__init__(parent, text="📈 Estatísticas Gerais", padding=(3, 2))
         
         self.start_time = None
-        self.baseline_time = None  # Tempo estimado do pipeline tradicional
-        
+
         # Grid de estatísticas
         stats_grid = ttk.Frame(self)
         stats_grid.pack(fill=tk.X)
-        
+
         # Linha 1
         row1 = ttk.Frame(stats_grid)
-        row1.pack(fill=tk.X, pady=2)
-        
+        row1.pack(fill=tk.X, pady=1)
+
         self.time_label = self._create_stat_label(row1, "⏱️ Tempo:", "00:00")
-        self.disk_label = self._create_stat_label(row1, "💾 Disco:", "0 MB")
-        self.threads_label = self._create_stat_label(row1, "🧵 Threads:", "N/A")
-        self.cpu_label = self._create_stat_label(row1, "🌡️ CPU:", "0%")
-        
+        self.disk_label = self._create_stat_label(row1, "Baixado:", "0.0 MiB")
+        self.generated_label = self._create_stat_label(row1, "Arquivos gerados:", "N/D")
+        self.network_label = self._create_stat_label(row1, "Rede:", "Inativa")
+        self.backend_label = self._create_stat_label(row1, "Backend:", "N/D")
+
         # Linha 2
         row2 = ttk.Frame(stats_grid)
-        row2.pack(fill=tk.X, pady=2)
-        
-        self.gain_label = self._create_stat_label(row2, "🎯 Pipeline Gain:", "+0%", wide=True)
-        self.network_label = self._create_stat_label(row2, "📡 Network:", "N/A", wide=True)
-    
-    def _create_stat_label(self, parent, title, value, wide=False):
+        row2.pack(fill=tk.X, pady=1)
+
+        self.threads_label = self._create_stat_label(row2, "Threads Whisper:", "N/D")
+        self.cpu_label = self._create_stat_label(row2, "CPU:", "N/D")
+
+        self.gpu_label = self._create_stat_label(row2, "GPU:", "N/D")
+        self.vram_label = self._create_stat_label(row2, "VRAM:", "N/D")
+
+    def _create_stat_label(self, parent, title, value):
         """Cria um par de labels para estatística"""
         frame = ttk.Frame(parent)
-        if wide:
-            frame.pack(side=tk.LEFT, padx=15, fill=tk.X, expand=True)
-        else:
-            frame.pack(side=tk.LEFT, padx=10)
-        
+        frame.pack(side=tk.LEFT, padx=6)
+
         title_label = ttk.Label(
             frame,
             text=title,
@@ -75,80 +75,47 @@ class SystemStatsPanel(ttk.LabelFrame):
             seconds = int(elapsed % 60)
             self.time_label.config(text=f"{minutes:02d}:{seconds:02d}")
     
-    def update_disk(self, mb):
-        """Atualiza uso de disco"""
-        self.disk_label.config(text=f"{mb:.1f} MB")
-    
-    def update_threads(self, used, total=None):
-        """Atualiza contagem de threads"""
-        if total:
-            self.threads_label.config(text=f"{used}/{total}")
-        else:
-            self.threads_label.config(text=str(used))
-    
-    def update_cpu(self, percent):
-        """Atualiza uso de CPU"""
-        self.cpu_label.config(text=f"{percent:.0f}%")
-        
-        # Cor baseada no uso
-        if percent > 80:
-            self.cpu_label.config(foreground="red")
-        elif percent > 50:
-            self.cpu_label.config(foreground="orange")
-        else:
-            self.cpu_label.config(foreground="#007bff")
-    
-    def update_gain(self, percent):
-        """
-        Atualiza ganho do pipeline
-        
-        Args:
-            percent: Ganho percentual (positivo = mais rápido)
-        """
-        if percent > 0:
-            self.gain_label.config(
-                text=f"+{percent:.0f}%",
-                foreground="green"
-            )
-        elif percent < 0:
-            self.gain_label.config(
-                text=f"{percent:.0f}%",
-                foreground="red"
-            )
-        else:
-            self.gain_label.config(
-                text="0%",
-                foreground="#666666"
-            )
-    
+    @staticmethod
+    def _size(value):
+        if value is None:
+            return "N/D"
+        if 0 < value < 1024:
+            return f"{value} B"
+        if 0 < value < 1024 ** 2:
+            return f"{value / 1024:.1f} KiB"
+        return f"{value / (1024 ** 2):.1f} MiB"
+
+    def update_files(self, downloaded, generated):
+        self.disk_label.config(text=self._size(downloaded))
+        self.generated_label.config(text=self._size(generated))
+
+    def update_threads(self, requested=None, effective=None, observed=None):
+        setting = "N/D" if requested is None else ("Auto" if not requested else f"Pedido {requested}")
+        self.threads_label.config(
+            text=f"{setting} → {effective or 'N/D'} · observadas {observed or 'N/D'}"
+        )
+
+    def update_cpu(self, system=None, app=None, whisper=None):
+        def pct(value):
+            return "N/D" if value is None else f"{value:.0f}%"
+
+        self.cpu_label.config(text=f"Sistema {pct(system)} · App {pct(app)} · Whisper {pct(whisper)}")
+
+    def update_gpu(self, backend=None, percent=None, memory=None):
+        self.backend_label.config(text=backend or "N/D")
+        self.gpu_label.config(text="N/D" if percent is None else f"{percent}%")
+        self.vram_label.config(text="N/D" if memory is None else f"{memory} MiB")
+
     def update_network(self, info):
         """Atualiza informação de rede"""
         self.network_label.config(text=info)
-    
-    def calculate_pipeline_gain(self, actual_time, estimated_traditional_time):
-        """
-        Calcula o ganho do pipeline streaming vs tradicional
-        
-        Args:
-            actual_time: Tempo real em segundos
-            estimated_traditional_time: Tempo estimado do modo tradicional
-        
-        Returns:
-            Ganho percentual
-        """
-        if estimated_traditional_time > 0:
-            gain = ((estimated_traditional_time - actual_time) / estimated_traditional_time) * 100
-            self.update_gain(gain)
-            return gain
-        return 0
-    
+
     def reset(self):
         """Reseta todas as estatísticas"""
         self.start_time = None
-        self.baseline_time = None
         self.time_label.config(text="00:00")
-        self.disk_label.config(text="0 MB")
-        self.threads_label.config(text="N/A")
-        self.cpu_label.config(text="0%", foreground="#007bff")
-        self.gain_label.config(text="+0%", foreground="#666666")
-        self.network_label.config(text="N/A")
+        self.update_files(0, None)
+        self.update_threads()
+        self.update_cpu()
+        self.update_gpu()
+        self.update_network("Inativa")

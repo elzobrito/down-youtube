@@ -1,3 +1,4 @@
+import re
 from pathlib import Path
 
 
@@ -62,18 +63,44 @@ class Exporter:
 
         c = canvas.Canvas(filepath, pagesize=letter)
         width, height = letter
-        c.setFont("Helvetica-Bold", 16)
-        c.drawString(50, height - 50, title)
-        c.setFont("Helvetica", 11)
-        y = height - 80
-        for line in (text or "").split("\n"):
-            if y < 50:
-                c.showPage()
-                y = height - 50
-                c.setFont("Helvetica", 11)
-            c.drawString(50, y, line[:100])
-            y -= 15
+        y = height - 50
+        for content, font, size, step in ((title, "Helvetica-Bold", 16, 20), (text, "Helvetica", 11, 15)):
+            c.setFont(font, size)
+            for line in Exporter._wrap(content, font, size, width - 100):
+                if y < 50:
+                    c.showPage()
+                    y = height - 50
+                    c.setFont(font, size)
+                c.drawString(50, y, line)
+                y -= step
+            y -= 10
         c.save()
+
+    @staticmethod
+    def _wrap(text, font, size, width):
+        """Lines that fit the width, keeping every word and the indentation."""
+        from reportlab.pdfbase.pdfmetrics import stringWidth
+
+        def fits(part):
+            return stringWidth(part, font, size) <= width
+
+        for paragraph in (text or "").splitlines():
+            line = ""
+            for word in re.findall(r"\s*\S+", paragraph.expandtabs(4)):
+                if line and fits(line + word):
+                    line += word
+                    continue
+                if line:
+                    yield line
+                    word = word.lstrip()
+                while not fits(word):  # A long link, for example: continue it on the next line.
+                    end = 1
+                    while fits(word[:end + 1]):
+                        end += 1
+                    yield word[:end]
+                    word = word[end:]
+                line = word
+            yield line
 
     @staticmethod
     def _format_timestamp_srt(seconds):

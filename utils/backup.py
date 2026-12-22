@@ -13,7 +13,11 @@ import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 
-from config import Config
+from config import Config, assert_write_allowed
+
+
+class BackupCheckError(RuntimeError):
+    """A cópia foi feita, mas o conteúdo está danificado."""
 
 
 def _utc_stamp() -> str:
@@ -40,7 +44,7 @@ def quick_check(db_path: Path) -> str:
         conn.close()
 
 
-def backup_database(destination_dir, *, source_path=None, filename=None):
+def backup_database(destination_dir=None, *, source_path=None, filename=None, automatic: bool = False):
     """Backup app DB via sqlite3 backup API.
 
     Returns the Path of the backup file. Raises RuntimeError if quick_check fails.
@@ -53,34 +57,42 @@ def backup_database(destination_dir, *, source_path=None, filename=None):
     if not source.exists():
         raise FileNotFoundError(f"source database not found: {source}")
 
-    destination_dir = Path(destination_dir)
+    if destination_dir is None:
+        destination_dir = Path(getattr(config, "backups_dir", Path(config.data_dir) / "backups"))
+        automatic = True
+    else:
+        destination_dir = Path(destination_dir)
+    if automatic:
+        assert_write_allowed(destination_dir, operation="automatic_backup")
     destination_dir.mkdir(parents=True, exist_ok=True)
 
     if filename:
         target = destination_dir / filename
     else:
         target = destination_dir / f"{source.stem}.bak-{_utc_stamp()}{source.suffix}"
+    if automatic:
+        assert_write_allowed(target, operation="automatic_backup")
 
-    # Online backup API — safe while source may be open by the app.
-    src = sqlite3.connect(str(source))
+    # Online backup API — safe while source may be open by the app. The final name only
+    # appears after the check, so a full disk never leaves a partial file that looks valid.
+    partial = target.with_name(target.name + ".partial")
     try:
-        dst = sqlite3.connect(str(target))
+        src = sqlite3.connect(str(source))
         try:
-            src.backup(dst)
-            dst.commit()
+            dst = sqlite3.connect(str(partial))
+            try:
+                src.backup(dst)
+                dst.commit()
+            finally:
+                dst.close()
         finally:
-            dst.close()
+            src.close()
+        check = quick_check(partial)
+        if check != "ok":
+            raise BackupCheckError(f"backup quick_check failed: {check}")
+        partial.replace(target)
     finally:
-        src.close()
-
-    check = quick_check(target)
-    if check != "ok":
-        try:
-            target.unlink(missing_ok=True)
-        except TypeError:
-            if target.exists():
-                target.unlink()
-        raise RuntimeError(f"backup quick_check failed: {check}")
+        partial.unlink(missing_ok=True)
 
     digest = sha256_file(target)
     meta = {
@@ -106,6 +118,7 @@ def restore_database(backup_path, *, destination_path=None):
     config = Config()
     source = Path(backup_path)
     destination = Path(destination_path) if destination_path else Path(config.db_path)
+    assert_write_allowed(destination, operation="restore_database")
     if not source.exists():
         raise FileNotFoundError(f"backup not found: {source}")
 
@@ -115,6 +128,7 @@ def restore_database(backup_path, *, destination_path=None):
 
     destination.parent.mkdir(parents=True, exist_ok=True)
     tmp = destination.with_suffix(destination.suffix + f".restore-tmp-{_utc_stamp()}")
+    assert_write_allowed(tmp, operation="restore_database_tmp")
 
     src = sqlite3.connect(str(source))
     try:

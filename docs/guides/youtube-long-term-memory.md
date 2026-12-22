@@ -6,13 +6,13 @@ Base de conhecimento local derivada das transcrições do **down-youtube**, inde
 
 | Artefato | Path típico |
 |----------|-------------|
-| App DB (fonte de verdade) | `~/.youtube_transcriber/youtube_transcriber.db` |
-| RAG DB (projeção) | `~/.youtube_transcriber/youtube_rag.sqlite` |
-| Corpus | `~/.youtube_transcriber/rag_corpus/t-{id}.md` |
-| Manifest (metadados citáveis) | `~/.youtube_transcriber/rag_manifest.jsonl` |
-| Relatório backfill | `~/.youtube_transcriber/rag_backfill_report.json` |
+| App DB (fonte de verdade) | `~/.youtube_transcriber/v2/youtube_transcriber.db` |
+| RAG DB (projeção) | `~/.youtube_transcriber/v2/youtube_rag.sqlite` |
+| Corpus | `~/.youtube_transcriber/v2/rag_corpus/t-{id}.md` |
+| Manifest (metadados citáveis) | `~/.youtube_transcriber/v2/rag_manifest.jsonl` |
+| Relatório backfill | `~/.youtube_transcriber/v2/rag_backfill_report.json` |
 
-Modo portátil: tudo sob `./data/` do app.
+Modo portátil: tudo sob `./data/v2/` do app. Até a versão 3.5 os arquivos ficavam sem a pasta `v2`; os de lá não são mais atualizados.
 
 ## Variáveis de ambiente
 
@@ -24,14 +24,14 @@ Modo portátil: tudo sob `./data/` do app.
 Não use `YOUTUBE_RAG_DB` como contrato do motor — o rag-sqlite só honra `RAG_SQLITE_DB` / `--db`.
 
 ```bash
-export RAG_SQLITE_DB="$HOME/.youtube_transcriber/youtube_rag.sqlite"
+export RAG_SQLITE_DB="$HOME/.youtube_transcriber/v2/youtube_rag.sqlite"
 ```
 
 ## Playbook (CLI)
 
 ```bash
 CLI="${RAG_SQLITE_CLI:-rag-sqlite}"
-DB="${RAG_SQLITE_DB:-$HOME/.youtube_transcriber/youtube_rag.sqlite}"
+DB="${RAG_SQLITE_DB:-$HOME/.youtube_transcriber/v2/youtube_rag.sqlite}"
 
 $CLI --db "$DB" health
 $CLI --db "$DB" stats

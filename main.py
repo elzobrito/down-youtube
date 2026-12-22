@@ -24,6 +24,14 @@ def build_parser():
         dest="urls_file",
         help="Arquivo .txt com uma URL por linha.",
     )
+    window = parser.add_mutually_exclusive_group()
+    window.add_argument(
+        "--qt", action="store_true",
+        help="Abrir a interface em Qt. É o padrão; com a opção, a falta do PySide6 é um erro.",
+    )
+    window.add_argument(
+        "--antiga", action="store_true", help="Abrir a interface anterior, em Tkinter, com os mesmos dados.",
+    )
     return parser
 
 
@@ -69,18 +77,61 @@ def run_cli(urls):
     return exit_code
 
 
+def _validate_qt_data():
+    """A consulta de prontidão sozinha permite ler um esquema sem permissão de escrita."""
+    from contextlib import closing
+    from config import Config
+    from database import _connect, _ReadOnlyGuardConnection, SchemaReadOnlyError, ensure_database_ready
+
+    Config()
+    with closing(_connect()) as connection:
+        if isinstance(connection, _ReadOnlyGuardConnection):
+            raise SchemaReadOnlyError(connection._ro_message)
+    ensure_database_ready()
+
+
 def main():
+    from config import DataMigrationRequiredError
+    from database import MigrationBlockedError, SchemaReadOnlyError
+
     parser = build_parser()
     args = parser.parse_args()
+    if (args.qt or args.antiga) and (args.urls or args.url_options or args.urls_file):
+        parser.error("--qt e --antiga não aceitam entradas da linha de comando.")
     urls = collect_urls(args)
 
-    if urls:
-        return run_cli(urls)
+    try:
+        if urls:
+            return run_cli(urls)
 
-    from gui.app import run
+        if not args.antiga:
+            try:
+                from gui_qt.window import run as run_qt
+            except ImportError as exc:
+                if not (exc.name or "").startswith(("PySide6", "shiboken6")):
+                    raise
+                run_qt = None
+                print(
+                    "PySide6 indisponível. Instale com python -m pip install -r requirements.txt."
+                    + ("" if args.qt else " Abrindo a interface anterior."),
+                    file=sys.stderr,
+                )
+                if args.qt:
+                    return 2
+            if run_qt:
+                return run_qt(_validate_qt_data, {
+                    DataMigrationRequiredError: "Preparação de dados necessária",
+                    MigrationBlockedError: "Migração do banco bloqueada",
+                    SchemaReadOnlyError: "Banco em modo somente leitura",
+                })
 
-    run()
-    return 0
+        from gui.app import run
+
+        run()
+        return 0
+    except (DataMigrationRequiredError, SchemaReadOnlyError, MigrationBlockedError) as exc:
+        print(f"Erro: {exc}", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":

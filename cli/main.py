@@ -50,6 +50,7 @@ def build_parser() -> argparse.ArgumentParser:
     lib_list = lib_sub.add_parser("list", help="List transcriptions")
     lib_list.add_argument("--query", "-q", help="Search text")
     lib_list.add_argument("--limit", type=int, default=20)
+    lib_list.add_argument("--offset", type=int, default=0)
 
     # serve
     serve_p = sub.add_parser("serve", help="Run HTTP API (FastAPI/uvicorn)")
@@ -61,18 +62,23 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    from database import init_database
+    from config import DataMigrationRequiredError
+    from database import MigrationBlockedError, SchemaReadOnlyError, ensure_database_ready
 
-    init_database()
     parser = build_parser()
     args = parser.parse_args(argv)
 
-    if args.command == "jobs":
-        return _cmd_jobs(args)
-    if args.command == "library":
-        return _cmd_library(args)
-    if args.command == "serve":
-        return _cmd_serve(args)
+    try:
+        ensure_database_ready()
+        if args.command == "jobs":
+            return _cmd_jobs(args)
+        if args.command == "library":
+            return _cmd_library(args)
+        if args.command == "serve":
+            return _cmd_serve(args)
+    except (DataMigrationRequiredError, SchemaReadOnlyError, MigrationBlockedError) as exc:
+        print(f"Erro: {exc}", file=sys.stderr)
+        return 2
     parser.error("unknown command")
     return 2
 
@@ -108,7 +114,8 @@ def _cmd_jobs(args) -> int:
     if args.jobs_cmd == "list":
         jobs = list_jobs(status=args.status, limit=args.limit)
         for j in jobs:
-            print(f"{j.id}\t{j.status}\t{j.input_type}\t{j.input_value[:80]}")
+            extra = f"\t{j.compatibility_notice}" if j.compatibility_notice else ""
+            print(f"{j.id}\t{j.status}\t{j.input_type}\t{j.input_value[:80]}{extra}")
         return 0
 
     if args.jobs_cmd == "cancel":
@@ -123,7 +130,11 @@ def _cmd_library(args) -> int:
     from app.library import list_transcriptions
 
     if args.lib_cmd == "list":
-        items = list_transcriptions(query=args.query, limit=args.limit)
+        items = list_transcriptions(
+            query=args.query,
+            limit=args.limit,
+            offset=getattr(args, "offset", 0),
+        )
         print(json.dumps(items, indent=2, default=str))
         return 0
     return 2

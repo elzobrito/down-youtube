@@ -292,3 +292,27 @@ def test_plain_text_fallback_has_no_timestamp_segments():
     result = TranscriptImprover(client=FakeClient()).improve(transcription)
     assert result["improved_segments"] is None
     assert "Primeira frase" in result["improved_text"]
+
+
+def _talk(count, text="uma fala comum de aula gravada, com mais ou menos este tamanho de texto"):
+    segments = [{"start": i, "end": i + 1, "text": f"{i} {text}"} for i in range(count)]
+    return {"full_text": " ".join(item["text"] for item in segments), "segments": segments}
+
+
+def test_default_chunks_are_small_and_use_the_small_context():
+    client = FakeClient()
+    result = TranscriptImprover(client=client).improve(_talk(20))
+    asked = [len(call["payload"]["central_ids"]) for call in client.calls]
+    assert asked == [6, 6, 6, 2] and result["chunk_count"] == 4
+    assert {call["kwargs"]["options"]["num_ctx"] for call in client.calls} == {4096}
+    assert len(result["proposals"]["segments"]) == 20
+
+
+def test_text_that_does_not_fit_uses_the_full_context():
+    client = FakeClient()
+    # Sem pontuação nem tempos: uma única fala enorme, que não pode ser dividida.
+    TranscriptImprover(client=client).improve({"full_text": "palavra " * 1500, "segments": None})
+    assert [call["kwargs"]["options"]["num_ctx"] for call in client.calls] == [12288]
+    client = FakeClient()
+    TranscriptImprover(client=client, num_ctx=2048).improve(_talk(2))
+    assert client.calls[0]["kwargs"]["options"]["num_ctx"] == 2048

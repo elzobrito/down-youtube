@@ -11,7 +11,8 @@ from pydantic import BaseModel, Field, model_validator
 from api.deps import require_api_token
 from app.jobs import cancel_job, create_job, get_job, list_jobs, start_worker_loop
 from app.library import get_transcription_detail, list_transcriptions
-from database import get_transcription, init_database
+from config import DataMigrationRequiredError
+from database import MigrationBlockedError, SchemaReadOnlyError, get_transcription, init_database
 
 
 class JobCreate(BaseModel):
@@ -31,6 +32,18 @@ def create_app() -> FastAPI:
         version="1.0.0",
         description="Jobs and library API over the shared application layer.",
     )
+
+    @app.exception_handler(DataMigrationRequiredError)
+    def _handle_migration_required(_request, exc: DataMigrationRequiredError):
+        return JSONResponse(status_code=503, content={"detail": str(exc)})
+
+    @app.exception_handler(MigrationBlockedError)
+    def _handle_migration_blocked(_request, exc: MigrationBlockedError):
+        return JSONResponse(status_code=503, content={"detail": str(exc)})
+
+    @app.exception_handler(SchemaReadOnlyError)
+    def _handle_schema_ro(_request, exc: SchemaReadOnlyError):
+        return JSONResponse(status_code=409, content={"detail": str(exc)})
 
     @app.on_event("startup")
     def _startup():
@@ -64,7 +77,15 @@ def create_app() -> FastAPI:
             raise HTTPException(status_code=404, detail="job not found")
         return job.to_dict()
 
-    @app.post("/v1/jobs/{job_id}/cancel", dependencies=[Depends(require_api_token)])
+    @app.post(
+        "/v1/jobs/{job_id}/cancel",
+        dependencies=[Depends(require_api_token)],
+        description=(
+            "Cancela um trabalho na fila imediatamente ou registra o pedido de cancelamento "
+            "para um trabalho em execução. Para trabalhos em execução, a resposta pode devolver "
+            "status='running' com cancel_requested_at preenchido até o executor encerrar o trabalho."
+        ),
+    )
     def cancel_job_route(job_id: str):
         ok = cancel_job(job_id)
         if not ok:

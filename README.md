@@ -19,21 +19,21 @@ ASCII logo (raster of [`assets/icon.svg`](assets/icon.svg): disc + play/download
 
 Local-first tool for downloading, transcribing, organizing, and exporting media.
 **YouTube** is first-class; other sites (e.g. Vimeo, X/Twitter) work **best-effort**
-via `yt-dlp`. Local files are supported. Stack: `yt-dlp`, FFmpeg, `whisper.cpp`,
-SQLite, optional Ollama + [rag-sqlite](https://github.com/elzobrito/rag-sqlite).
+via `yt-dlp`. Local files are supported. Stack: PySide6 (Qt), `yt-dlp`, FFmpeg,
+`whisper.cpp`, SQLite, optional Ollama + [rag-sqlite](https://github.com/elzobrito/rag-sqlite).
 
 Window / desktop icon: [`assets/icon.svg`](assets/icon.svg) (+ PNG exports).
 
-![Python](https://img.shields.io/badge/Python-3.8+-blue.svg)
+![Python](https://img.shields.io/badge/Python-3.10+-blue.svg)
 ![License](https://img.shields.io/badge/License-MIT-green.svg)
-![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20Linux-lightgrey.svg)
+![Platform](https://img.shields.io/badge/Platform-Linux-lightgrey.svg)
 
 In one line:
 
 ```text
 URL (video or playlist) or media file
   -> Expand playlist if needed
-  -> Download/convert
+  -> Reuse published captions, or download/convert
   -> Transcribe (chunk long audio)
   -> Review / export / chat / long-term memory
 ```
@@ -44,7 +44,7 @@ All three interfaces share one application layer and one SQLite database:
 
 ```text
 ┌─────────────┐  ┌─────────────┐  ┌──────────────────┐
-│  GUI (Tk)   │  │  CLI        │  │  API HTTP        │
+│  GUI (Qt)   │  │  CLI        │  │  API HTTP        │
 │  desktop    │  │  scripts    │  │  FastAPI         │
 └──────┬──────┘  └──────┬──────┘  └────────┬─────────┘
        │                │                  │
@@ -62,7 +62,8 @@ All three interfaces share one application layer and one SQLite database:
 
 | Interface | Entry | Notes |
 | --- | --- | --- |
-| **Desktop GUI** | `python main.py` | Tkinter; Download/Fila enqueue via `app.jobs` (same queue as CLI/API) |
+| **Desktop GUI** | `python main.py` | PySide6; uses the same queue as CLI/API |
+| **Previous GUI** | `python main.py --antiga` | Tkinter, same data; also opens by itself when PySide6 is not installed |
 | **CLI jobs** | `python -m cli jobs …` | Create / status / list / cancel |
 | **HTTP API** | `python -m cli serve` | FastAPI default `http://127.0.0.1:8765` |
 | **Sync CLI** | `python main.py URL…` | Creates a job and waits for completion |
@@ -70,10 +71,11 @@ All three interfaces share one application layer and one SQLite database:
 ### Job lifecycle
 
 ```text
-queued → running → done | failed | cancelled
+draft → queued → running → done | failed | cancelled
 ```
 
-- One job runs at a time (v1).
+- One job runs at a time, across every process that uses the same data (GUI, CLI and API).
+- Cancelling reaches a job that runs in another process and ends its child programs.
 - Mutations use **POST**; status uses **GET** (never trigger downloads via GET).
 - Optional API auth: set `DOWN_YOUTUBE_API_TOKEN` and send `X-API-Key` or `Authorization: Bearer …`.
 - Full HTTP/CLI reference: **[docs/guides/web-api.md](docs/guides/web-api.md)**.
@@ -113,7 +115,8 @@ Notes:
 
 ## At A Glance
 
-- Runs on Windows and Linux with the same Python entry point.
+- Tested on Linux (Wayland and X11). The code keeps Windows paths, but the current
+  desktop interface **has not been tested on Windows**.
 - Downloads YouTube audio or video through `yt-dlp` (full support), plus other
   sites **best-effort** via the same engine (not DRM); cookies for restricted sessions;
   single videos and playlists/sets.
@@ -123,8 +126,11 @@ Notes:
 - **Long audio (>10 minutes)** is automatically split into **5-minute owned
   intervals** with 5-second overlap and silence-aware cuts, then merged with
   timestamp de-duplication (reduces prolonged Whisper hallucination loops).
-- Stores history, queues, settings, transcriptions, translations, and chat
-  sessions in SQLite.
+- Can **use the captions published with a video** instead of transcribing, without
+  downloading the media, or keep both texts and let you choose the active one.
+- **Converts media** with FFmpeg: container change without re-encoding, simple and
+  advanced modes, and hardware encoders that passed a real test on the machine.
+- Stores history, queue, settings, transcriptions, and chat sessions in SQLite.
 - Builds an optional **long-term memory** projection via
   [rag-sqlite](https://github.com/elzobrito/rag-sqlite) (`youtube_rag.sqlite` +
   `rag_corpus/`) for retrieval-augmented chat across the library.
@@ -136,7 +142,7 @@ Notes:
 - Includes a streaming pipeline that overlaps download and conversion work,
   plus traditional and keep-video modes.
 - **Shared job queue** across GUI, CLI, and HTTP API (`app.jobs` + `jobs` table).
-- **Polished Light/Dark (Custom)** ttk themes on the desktop UI.
+- Light and dark themes, full keyboard use, and accessible names on every control.
 - SQLite backup/restore uses the Online Backup API + integrity check + SHA-256.
 
 ## Feature Inventory
@@ -150,27 +156,24 @@ Implemented user-facing capabilities:
 | Download | `yt-dlp` audio/video download (YouTube-aware opts only on YouTube hosts), cookies, progress hooks, streaming→traditional fallback, optional best video/audio quality settings |
 | Conversion | FFmpeg audio extraction, normalization, WAV conversion, media duration detection |
 | Transcription | `whisper.cpp` execution, language selection, thread/beam/best-of settings, optional GPU/VAD/context hardening, duplicate detection by audio hash; **long audio (>10 min) → 5 min overlap/silence-aware chunks**, timestamp de-duplication, cancel/progress across chunks |
-| Queue | Add URLs, import `.txt` lists, process pending/failed items, retry count tracking, remove selected items, clear queue |
-| Library | Full-text search, language filter, Original/Aprimorada/Estudo preview, local IA draft/review history, open/copy/delete, mark/unmark as used |
+| Text source | Whisper, published captions first, captions only, or both for comparison; author or automatic captions, with the language of your choice |
+| Queue | Add links, import `.txt` lists, reorder (buttons, keys, drag), pause the queue or an item, pause a running download, process selected/failed items, retry count and reason |
+| Library | Cards or compact list with thumbnails, all items paged, search in text, title, channel and file name, language filter, Original/Aprimorada/Estudo, compare versions, mark as used |
+| Convert media | Single files or batches, name preview, MP4, MKV, WebM, MP3, M4A, WAV and FLAC, MOV without re-encoding, resolution, frame rate, codec, bitrate, volume, tracks and subtitles, NVENC/VAAPI/QSV when they really work |
 | Media access | Open saved audio or video files through the operating system |
 | Export | TXT, SRT, VTT, DOCX, PDF, and Markdown export for the version displayed |
 | Chat | Ollama connection check, model configuration, streamed chat responses, persistent chat sessions per transcription; LTM retrieval (`remember`) with video vs full-library scope |
-| History | Processing records, status tracking, failed-item reprocessing |
-| Settings | FFmpeg path, whisper CLI/model/VAD paths, output directory, cookies path, language, performance, **Light/Dark (Custom)** themes, notifications, streaming pipeline, independent Ollama chat/improvement models, LTM health/backfill; long-audio defaults `threshold=600s`, `chunk=300s`, `overlap=5s`, silence-aware cuts; optional `--max-context` and `--suppress-nst`; **video_download_best_quality** (max yt-dlp video when keeping original) |
+| History | Every record, search, reprocessing, repeat a conversion with the same options |
+| Settings | Paths, language, performance, captions, themes, notifications, Ollama models, long-term memory, backup; long-audio defaults `threshold=600s`, `chunk=300s`, `overlap=5s`, silence-aware cuts |
 | Long-term memory | `core/rag_bridge.py` projects transcriptions to `rag_corpus/`, indexes via rag-sqlite CLI, manifest lookup for citations, durable index queue |
-| Diagnostics | FFmpeg test button, stage progress panels, system stats, enhanced log with save/clear, NERD metrics panel |
+| Diagnostics | State, path and version of each component; device choice (automatic, CPU or a given GPU) with the device really used |
+| Components | Download, check and remove official whisper.cpp models; look up, install and undo a `yt-dlp` update. Network is used only after a click |
 | Notifications | Windows toast notifications through `winotify`; Linux desktop notifications through `notify-send` |
-| Data safety | SQLite backup/restore via Online Backup API + `quick_check` + SHA-256 (Settings tab) |
+| Data safety | SQLite backup/restore via Online Backup API + `quick_check` + SHA-256 (**Configurações**) |
 | Portability | Portable-mode helpers through `portable.flag`; `.gitignore` excludes `data/`, sqlite, corpus |
 
-Present in the codebase but not fully wired into the current UI:
-
-| Area | Current state |
-| --- | --- |
-| Google Drive upload | Backend integration exists, but the Library button currently shows a placeholder message |
-| Translation | Translator helper exists, but the Library button currently shows a placeholder message |
-| Export all ZIP | Menu item exists, but the handler currently shows a placeholder message |
-| `yt-dlp` updater | Update helper exists, but there is no visible UI flow in the current app |
+Not available: Google Drive upload, text translation, and "export all" as ZIP. The
+previous interface shows these buttons, but they only display a notice.
 
 ## Quickstart
 
@@ -197,6 +200,21 @@ python -m pip install --upgrade pip
 python -m pip install -r requirements.txt
 python main.py
 ```
+
+`python main.py --antiga` opens the previous Tkinter interface with the same data.
+
+#### Data from versions before 4.0
+
+Version 4.0 keeps its data in `~/.youtube_transcriber/v2`. If an older database is
+found, the app stops and asks you to prepare the data first. Close every instance, then:
+
+```bash
+python -m utils.data_upgrade             # shows the plan, writes nothing
+python -m utils.data_upgrade --executar  # backs up, copies, migrates and checks
+```
+
+The old database is kept unchanged and becomes read-only, so an older version cannot
+write to it by mistake. Portable mode does the same inside `data/`.
 
 ### CLI (jobs)
 
@@ -254,7 +272,7 @@ When no URL is passed, the desktop interface opens. See
 
 ### Python
 
-Python 3.8 or newer is required.
+Python 3.10 or newer is required. The current version is tested with Python 3.14.
 
 ```bash
 python --version
@@ -288,8 +306,9 @@ cmake --build build --config Release
 ./models/download-ggml-model.sh base
 ```
 
-Configure the app with the path to the `whisper-cli` binary and the selected
-model file.
+Configure the app with the path to the `whisper-cli` binary. The model can be
+downloaded, checked and selected in **Configurações → Modelos do Whisper**, or
+pointed to by hand.
 
 ### Ollama
 
@@ -301,11 +320,11 @@ improvement model:
 ollama pull phi4-mini:latest
 ```
 
-In Biblioteca, select a transcription and choose **Aprimorar IA**. Processing
+In Biblioteca, select a transcription and choose **Aprimorar com IA**. Processing
 runs sequentially in background chunks and creates a draft; it never replaces
 the original. Review each proposed correction/outtake, then either approve the
 selection or reject the draft. Only an approved revision becomes the effective
-text used by search, Chat IA, and RAG. **Usar original** deactivates that
+text used by search, Chat IA, and RAG. **Voltar ao original** deactivates that
 revision and schedules the original for RAG reindexing.
 
 The study Markdown is derived deterministically from the faithful corrected
@@ -338,6 +357,8 @@ fi
 exec python3 "$ROOT/main.py" "$@"
 ```
 
+`youtube-transcriber --antiga` then opens the previous interface.
+
 Optional env vars:
 
 | Variable | Purpose |
@@ -357,38 +378,40 @@ that the venv (or system) Python can import the project dependencies.
 | Package | Purpose |
 | --- | --- |
 | `yt-dlp` | Download and metadata extraction (YouTube + multi-site extractors) |
-| `customtkinter` | Desktop UI components (optional/legacy widgets) |
+| `PySide6-Essentials` | Desktop interface (Qt, LGPL) |
+| `customtkinter` / `ttkthemes` | Previous Tkinter interface |
 | `Pillow` | Image handling |
 | `python-docx` | DOCX export |
 | `reportlab` | PDF export |
-| `deep-translator` | Translation support |
-| `google-auth-oauthlib` | Google OAuth support for Drive integration |
-| `google-api-python-client` | Google Drive API support |
-| `ttkthemes` | Tkinter themes |
+| `deep-translator` | Translation helper, not used by the interface |
+| `google-auth-oauthlib` / `google-api-python-client` | Drive integration, not used by the interface |
 | `fastapi` / `uvicorn` / `pydantic` | HTTP API (`python -m cli serve`) |
 | `httpx` | API tests / HTTP client support |
 | `winotify` | Optional Windows toast notifications |
 
 ## Interface
 
-The app is organized around the main transcription workflow.
+The desktop interface is in Portuguese. The sidebar has six screens:
 
-| Area | Purpose |
+| Screen | Purpose |
 | --- | --- |
-| Download | Process YouTube / multi-site URLs or local files, monitor progress, cancel work, inspect logs, and view NERD metrics |
-| Queue | Add URLs, import `.txt` lists, process pending/failed items, remove items, and clear the queue |
-| Library | Search, filter, preview, open, copy, delete, export, and mark completed transcriptions as used |
-| Chat | Ask Ollama questions about a selected transcription and keep persistent sessions |
-| History | Review previous processing attempts and rerun failed items |
-| Settings | Configure paths, cookies, language, performance, media retention, notifications, streaming, themes, Ollama, and backups |
+| Nova transcrição | Paste links or drop files, preview a link, choose playlist videos, set language, text source, device and quality per item, follow progress and log |
+| Converter mídia | Convert one file or a batch, with simple and advanced options |
+| Fila | Add, import, reorder, pause, retry and remove items |
+| Biblioteca | Search, filter and open transcriptions; reader with find, export, AI improvement, revisions, version comparison and chat |
+| Histórico | Every past attempt; reprocess or repeat |
+| Configurações | Paths, performance, captions, components and models, notifications, Ollama, memory, theme and backup |
 
 Useful shortcuts:
 
 | Shortcut | Action |
 | --- | --- |
-| `Enter` | Process the current URL |
-| `Escape` | Cancel or clear the current field |
-| `Ctrl+L` | Focus the URL field |
+| `Ctrl+L` | Go to the link field |
+| `Enter` | Start with the links in the field (`Shift+Enter` adds a line) |
+| `Escape` | Clear the current field; outside a field, offer to cancel the running job |
+| `Ctrl+F` | Search the library, or find in the open text |
+| `Alt+Up` / `Alt+Down` / `Alt+Home` | Move the selected queue items |
+| `Del` / `Ctrl+C` | Remove / copy the selected queue items |
 
 ## Long audio (chunked transcription)
 
@@ -438,7 +461,7 @@ Streaming:    Download ----- 30s
 Enable it from:
 
 ```text
-Settings -> Streaming Pipeline -> Save
+Configurações -> Converter enquanto baixa -> Salvar
 ```
 
 ## YouTube Cookies
@@ -463,11 +486,11 @@ with authentication or bot-check errors.
 | Beam size | `5` | Balanced quality and speed |
 | Best of | `1` | Default fast path |
 | GPU CUDA | Enabled only with a CUDA-enabled `whisper.cpp` build | Leave disabled for CPU builds |
-| Long-audio threshold | `3600` seconds | Split only when longer than 60 min |
-| Chunk length | `1800` seconds | 30-minute Whisper pieces |
-| Best video quality | Off by default | Settings → “Melhor qualidade de video possivel”; with **Manter video**, uses `bv*+ba/b`, richer YouTube clients, merge **MKV** if needed. Off = legacy `bestvideo+bestaudio` → MP4. |
-| Best audio quality | Off by default | Settings → “Melhor qualidade de audio possivel”: `ba/b` + better clients + sort by bitrate. Always builds **WAV 16 kHz mono** for Whisper; with **Manter audio**, also keeps HQ m4a/opus archive. Off = `bestaudio/best` → WAV. |
-| ASR audio preprocess | `off` by default | Settings → “Pre-processamento ASR”: **Desligado** / **Leve** / **Fala** (`off` / `light` / `speech`). Optional FFmpeg filters before Whisper (loudnorm, light denoise). Does **not** separate music beds or overlapping speakers. For difficult audio prefer a **medium** or **large** Whisper model (no automatic model switch). Snapshot is frozen per job/batch. |
+| Long-audio threshold | 10 minutes (`600` s) | Split only when longer |
+| Chunk length | 5 minutes (`300` s) | Length of each Whisper piece |
+| Best video quality | Off by default | Configurações → “Melhor qualidade de vídeo”; with **Guardar vídeo**, uses `bv*+ba/b`, richer YouTube clients, merge **MKV** if needed. Off = legacy `bestvideo+bestaudio` → MP4. |
+| Best audio quality | Off by default | Configurações → “Melhor qualidade de áudio”: `ba/b` + better clients + sort by bitrate. Always builds **WAV 16 kHz mono** for Whisper; with **Guardar áudio**, also keeps HQ m4a/opus archive. Off = `bestaudio/best` → WAV. |
+| ASR audio preprocess | `off` by default | Configurações → “Limpeza de áudio” (`off` / `light` / `speech`). Optional FFmpeg filters before Whisper (loudnorm, light denoise). Does **not** separate music beds or overlapping speakers. For difficult audio prefer a **medium** or **large** Whisper model (no automatic model switch). Snapshot is frozen per job/batch. |
 | Output directory | A user-writable folder | For example `~/Downloads/Transcriptions` on Linux or a user folder on Windows |
 
 ### ASR audio preprocess (optional)
@@ -497,6 +520,8 @@ defaults:
 | Problem | Fix |
 | --- | --- |
 | `yt-dlp` not found | Install dependencies with `python -m pip install -r requirements.txt` |
+| The app asks to prepare the data | Close every instance and run `python -m utils.data_upgrade --executar` (see [Data from versions before 4.0](#data-from-versions-before-40)) |
+| The previous interface opened instead of the new one | PySide6 is missing: `python -m pip install -r requirements.txt` |
 | Desktop launcher does not open | Check `Exec=` in the `.desktop` file, `~/.local/bin/youtube-transcriber` (or your wrapper), and `DOWN_YOUTUBE_ROOT` / `DOWN_YOUTUBE_VENV` |
 | `customtkinter` not found | Reinstall dependencies in the launcher virtual environment (`pip install -r requirements.txt`) |
 | YouTube asks for sign-in or bot confirmation | Export fresh cookies and configure them in Settings |
@@ -506,7 +531,7 @@ defaults:
 | Ollama does not connect | Confirm that `ollama serve` is running and the configured model exists |
 | Chat returns no response | Check the Ollama URL, model name, and server logs |
 | Transcript ends with endless repeated phrases | Reprocess with the default 5-minute overlap/silence-aware chunking; optionally test VAD, `max-context=0`, `--suppress-nst`, or a better Whisper model |
-| Poor ASR with background music/noise | Try Settings → Pre-processamento ASR → Leve or Fala; use medium/large model. Filters do not separate music or overlapping voices |
+| Poor ASR with background music/noise | Try Configurações → Limpeza de áudio; use medium/large model. Filters do not separate music or overlapping voices |
 | `maximum recursion depth exceeded` on long audio | Fixed in current tree: chunk progress must not re-enter the progress callback; pull latest `core/transcriber.py` |
 | Playlist only processes one video | Use a pure `playlist?list=` URL, or enable expand for `watch?v=&list=`; each item still downloads with `noplaylist` |
 
@@ -516,7 +541,8 @@ After transcriptions are saved, the app can project text into a local RAG index
 for library-wide questions:
 
 ```bash
-# smoke against the user RAG DB (default path under ~/.youtube_transcriber)
+# smoke against the user RAG DB of version 4.0
+RAG_SQLITE_DB="$HOME/.youtube_transcriber/v2/youtube_rag.sqlite" \
 ./scripts/memory_smoke.sh "your question"
 ```
 
@@ -541,24 +567,24 @@ down-youtube/
     icon.png / icon-*.png         raster exports for window / desktop launchers
 
   app/                            application layer (shared by GUI, CLI, API)
-    jobs.py                       job queue, worker bridge, batch jobs, hooks
-    library.py                    library read facade
-    models.py                     Job dataclass
+    jobs.py / queue.py            shared job queue, worker bridge, batches, pause
+    library.py / history.py       library and history services
+    conversion.py                 media conversion
+    captions.py                   published captions as the text source
+    revisions.py / chat.py        AI improvement and chat
+    components.py / models_manager.py   yt-dlp updates and Whisper models
+    diagnostics.py / devices.py   component state and device choice
 
   cli/                            python -m cli (jobs / library / serve)
   api/                            FastAPI app (POST/GET /v1/jobs, library, health)
 
-  gui/
-    app.py                        main window; enqueues work via app.jobs
-    tabs/
-      download_tab.py             URL hero + progress cards
-      queue_tab.py                desktop URL queue (UI)
-      library_tab.py              completed transcription library
-      chat_tab.py                 Ollama chat + LTM remember
-      history_tab.py              processing history
-      settings_tab.py             paths, quality, theme Light/Dark (Custom)
-    widgets/                      reusable Tkinter widgets
-    themes/                       polished ttk Light/Dark manager
+  gui_qt/                         desktop interface (PySide6)
+    window.py                     main window, prompts, startup and shutdown
+    bridge.py                     runs services outside the main thread
+    pages/                        one module per screen, plus reader, revisions, chat
+    models/ widgets/              list models, thumbnails, cards and controls
+
+  gui/                            previous Tkinter interface (main.py --antiga)
 
   core/
     worker.py                     pipeline orchestration (used by app.jobs)
@@ -576,6 +602,7 @@ down-youtube/
 
   utils/
     backup.py                     SQLite Online Backup API + hash
+    data_upgrade.py               prepares the v2 data folder
     portable.py
 
   docs/
@@ -588,19 +615,15 @@ down-youtube/
     memory_smoke.sh
 
   tests/
-    test_app_jobs.py              job store / queue
-    test_app_worker_bridge.py
-    test_gui_app_jobs.py          GUI batch enqueue
-    test_api_jobs.py / test_api_auth.py
-    test_cli_jobs.py
-    test_multisite_*.py
-    test_theme.py
-    …
+    test_qt_*.py                  Qt screens (skipped without PySide6)
+    test_*.py                     services, core, CLI, API, previous interface
+    bench_gui_jobs.py             opt-in performance benchmark
 ```
 
 ## Database
 
-Default path: `~/.youtube_transcriber/youtube_transcriber.db` (or portable `data/`).
+Default path: `~/.youtube_transcriber/v2/youtube_transcriber.db` (or portable `data/v2/`).
+Set `YT_TRANSCRIBER_DATA_DIR` to use another, isolated folder, for example in tests.
 
 | Table | Purpose |
 | --- | --- |
@@ -610,8 +633,8 @@ Default path: `~/.youtube_transcriber/youtube_transcriber.db` (or portable `data
 | `transcription_revisions` | Immutable-origin improvement drafts, approvals, selected proposals, faithful segments, and study Markdown |
 | `translations` | Translated transcript text |
 | `history` | Processing attempts, status, and timing |
-| `queue` | Desktop “Fila” tab pending/failed URLs |
-| `jobs` | **Shared** async job queue for GUI, CLI, and API |
+| `jobs` / `batches` | **Shared** job queue for GUI, CLI, and API |
+| `queue` | Queue of versions before 4.0; migrated once to `jobs` |
 | `chat_sessions` | Ollama chat sessions per transcription |
 | `chat_messages` | Individual chat messages |
 
@@ -635,6 +658,20 @@ Default path: `~/.youtube_transcriber/youtube_transcriber.db` (or portable `data
 - [ ] Avaliar um fluxo na interface para baixar/verificar o Silero VAD canônico.
 
 ## Changelog
+
+### v4.0 — New desktop interface
+
+- New PySide6 interface with six screens, now the default. The Tkinter interface
+  stays available with `--antiga`.
+- Paused and reorderable queue, download pause, options frozen per item, several links
+  or files at once, playlist selection, and link preview.
+- Published captions as a text source, with comparison between caption and Whisper.
+- Media conversion, library thumbnails, full pagination, reader with find and export.
+- Component state, GPU choice, Whisper model manager and explicit `yt-dlp` updates.
+- One job at a time across processes; cancel reaches jobs of other processes.
+- Data moved to a `v2` folder, prepared by an explicit command that keeps the old data.
+- Validation: [docs/qa/gui-qt-validation.md](docs/qa/gui-qt-validation.md); plan:
+  [docs/plans/PLAN-gui-qt.md](docs/plans/PLAN-gui-qt.md).
 
 ### v3.5 — ASR anti-hallucination hardening
 

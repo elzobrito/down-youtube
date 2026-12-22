@@ -1,7 +1,16 @@
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 
-from database import get_setting, set_setting
+from database import (
+    ActiveWorkError,
+    CorruptDatabaseError,
+    _is_busy_or_locked_error,
+    _is_corrupt_db_error,
+    get_setting,
+    restore_database_guarded,
+    set_setting,
+    set_settings_bulk,
+)
 from utils.backup import backup_database, restore_database
 from gui.widgets.context_menu import attach_entry_context_menu
 from gui.widgets.tooltip import ToolTip
@@ -23,7 +32,85 @@ class SettingsTab(ttk.Frame):
         self.style = style
         self._create_widgets()
 
+    def _read_settings_values(self):
+        """Read and convert every SettingsTab field from the DB without writing anything."""
+        from gui.themes import THEME_DARK, THEME_LIGHT, normalize_theme_name
+
+        def _str_or_empty(key):
+            val = get_setting(key)
+            return "" if val is None else str(val)
+
+        raw_asr = get_setting("asr_audio_preprocess")
+        asr_norm = normalize_asr_preprocess_preset(raw_asr)
+        if raw_asr is not None and str(raw_asr).strip() and str(raw_asr).strip().lower() != asr_norm:
+            try:
+                if hasattr(self.app, "log"):
+                    self.app.log(
+                        f"⚠️ asr_audio_preprocess legado '{raw_asr}' normalizado para '{asr_norm}'"
+                    )
+            except Exception:
+                pass
+
+        stored_theme = get_setting("theme") or THEME_LIGHT
+        mode = normalize_theme_name(stored_theme)
+        if mode == "dark":
+            display_theme = THEME_DARK
+        elif mode == "light":
+            display_theme = THEME_LIGHT
+        else:
+            display_theme = stored_theme
+
+        return {
+            "ffmpeg_var": _str_or_empty("ffmpeg_path"),
+            "whisper_cli_var": _str_or_empty("whisper_cli"),
+            "whisper_model_var": _str_or_empty("whisper_model"),
+            "output_dir_var": _str_or_empty("output_dir"),
+            "cookies_var": get_setting("cookies_path") or "",
+            "language_var": _str_or_empty("whisper_language"),
+            "asr_preprocess_var": ASR_PREPROCESS_LABEL.get(asr_norm, "Desligado"),
+            "chunk_threshold_minutes_var": self._minutes_setting(
+                "whisper_long_audio_threshold_seconds", 600
+            ),
+            "chunk_minutes_var": self._minutes_setting("whisper_chunk_seconds", 300),
+            "chunk_overlap_var": get_setting("whisper_chunk_overlap_seconds") or "5",
+            "prefer_silence_chunks_var": get_setting("whisper_prefer_silence_chunks") != "0",
+            "vad_enabled_var": get_setting("whisper_vad_enabled") != "0",
+            "vad_model_var": get_setting("whisper_vad_model") or "",
+            "max_context_var": get_setting("whisper_max_context") or "0",
+            "suppress_nst_var": get_setting("whisper_suppress_nst") != "0",
+            "threads_var": _str_or_empty("whisper_threads"),
+            "beam_var": _str_or_empty("whisper_beam_size"),
+            "best_of_var": _str_or_empty("whisper_best_of"),
+            "use_gpu_var": get_setting("whisper_use_gpu") == "1",
+            "keep_audio_var": get_setting("keep_audio") == "1",
+            "keep_video_var": get_setting("keep_video") == "1",
+            "video_best_quality_var": get_setting("video_download_best_quality") == "1",
+            "audio_best_quality_var": get_setting("audio_download_best_quality") == "1",
+            "notifications_var": get_setting("notifications_enabled") == "1",
+            "streaming_var": get_setting("use_streaming_pipeline") == "1",
+            "theme_var": display_theme,
+            "ollama_url_var": _str_or_empty("ollama_url"),
+            "ollama_model_var": _str_or_empty("ollama_model"),
+            "transcript_improvement_model_var": (
+                get_setting("transcript_improvement_model") or "phi4-mini:latest"
+            ),
+            "rag_enabled_var": get_setting("rag_enabled") != "0",
+            "rag_provider_var": get_setting("rag_embedding_provider") or "hash",
+            "rag_model_var": get_setting("rag_embedding_model") or "embeddinggemma",
+            "rag_cli_var": get_setting("rag_sqlite_cli") or "rag-sqlite",
+        }
+
+    def _reload_from_database(self):
+        """Read all settings atomically before mutating any Tk var, then apply theme if changed."""
+        values = self._read_settings_values()
+        prev_theme = self.theme_var.get()
+        for var_name, val in values.items():
+            getattr(self, var_name).set(val)
+        if values["theme_var"] != prev_theme:
+            self._change_theme()
+
     def _create_widgets(self):
+        initial = self._read_settings_values()
         canvas = tk.Canvas(self)
         scrollbar = ttk.Scrollbar(self, orient="vertical", command=canvas.yview)
         scrollable_frame = ttk.Frame(canvas)
@@ -40,7 +127,7 @@ class SettingsTab(ttk.Frame):
         paths_frame.pack(fill=tk.X, padx=10, pady=10)
 
         ttk.Label(paths_frame, text="FFmpeg:").grid(row=0, column=0, sticky=tk.W, pady=5)
-        self.ffmpeg_var = tk.StringVar(value=get_setting("ffmpeg_path"))
+        self.ffmpeg_var = tk.StringVar(value=initial["ffmpeg_var"])
         ttk.Entry(paths_frame, textvariable=self.ffmpeg_var, width=50).grid(
             row=0, column=1, padx=5, pady=5
         )
@@ -55,7 +142,7 @@ class SettingsTab(ttk.Frame):
             width=10,
             command=lambda: self._browse_file(
                 self.ffmpeg_var,
-                [("Executavel", "*.exe"), ("Todos", "*.*")],
+                [("Executavel", ("*.exe", "*.EXE")), ("Todos", "*")],
             ),
         ).pack(side=tk.LEFT, padx=2)
         
@@ -69,7 +156,7 @@ class SettingsTab(ttk.Frame):
         ToolTip(btn_test_ffmpeg, "Verificar se o FFmpeg esta funcionando")
 
         ttk.Label(paths_frame, text="Whisper CLI:").grid(row=1, column=0, sticky=tk.W, pady=5)
-        self.whisper_cli_var = tk.StringVar(value=get_setting("whisper_cli"))
+        self.whisper_cli_var = tk.StringVar(value=initial["whisper_cli_var"])
         ttk.Entry(paths_frame, textvariable=self.whisper_cli_var, width=50).grid(
             row=1, column=1, padx=5, pady=5
         )
@@ -79,12 +166,12 @@ class SettingsTab(ttk.Frame):
             width=12,
             command=lambda: self._browse_file(
                 self.whisper_cli_var,
-                [("Executavel", "*.exe"), ("Todos", "*.*")],
+                [("Executavel", ("*.exe", "*.EXE")), ("Todos", "*")],
             ),
         ).grid(row=1, column=2, pady=5)
 
         ttk.Label(paths_frame, text="Modelo Whisper:").grid(row=2, column=0, sticky=tk.W, pady=5)
-        self.whisper_model_var = tk.StringVar(value=get_setting("whisper_model"))
+        self.whisper_model_var = tk.StringVar(value=initial["whisper_model_var"])
         ttk.Entry(paths_frame, textvariable=self.whisper_model_var, width=50).grid(
             row=2, column=1, padx=5, pady=5
         )
@@ -94,12 +181,12 @@ class SettingsTab(ttk.Frame):
             width=12,
             command=lambda: self._browse_file(
                 self.whisper_model_var,
-                [("Modelo", "*.bin"), ("Todos", "*.*")],
+                [("Modelo", ("*.bin", "*.BIN")), ("Todos", "*")],
             ),
         ).grid(row=2, column=2, pady=5)
 
         ttk.Label(paths_frame, text="Pasta de Saida:").grid(row=3, column=0, sticky=tk.W, pady=5)
-        self.output_dir_var = tk.StringVar(value=get_setting("output_dir"))
+        self.output_dir_var = tk.StringVar(value=initial["output_dir_var"])
         ttk.Entry(paths_frame, textvariable=self.output_dir_var, width=50).grid(
             row=3, column=1, padx=5, pady=5
         )
@@ -111,7 +198,7 @@ class SettingsTab(ttk.Frame):
         ).grid(row=3, column=2, pady=5)
 
         ttk.Label(paths_frame, text="Cookies (opcional):").grid(row=4, column=0, sticky=tk.W, pady=5)
-        self.cookies_var = tk.StringVar(value=get_setting("cookies_path") or "")
+        self.cookies_var = tk.StringVar(value=initial["cookies_var"])
         ttk.Entry(paths_frame, textvariable=self.cookies_var, width=50).grid(
             row=4, column=1, padx=5, pady=5
         )
@@ -121,7 +208,7 @@ class SettingsTab(ttk.Frame):
             width=12,
             command=lambda: self._browse_file(
                 self.cookies_var,
-                [("Cookies", "*.txt"), ("Todos", "*.*")],
+                [("Cookies", ("*.txt", "*.TXT")), ("Todos", "*")],
             ),
         ).grid(row=4, column=2, pady=5)
 
@@ -138,7 +225,7 @@ class SettingsTab(ttk.Frame):
             sticky=tk.W,
             pady=5,
         )
-        self.language_var = tk.StringVar(value=get_setting("whisper_language"))
+        self.language_var = tk.StringVar(value=initial["language_var"])
         ttk.Combobox(
             transcription_frame,
             textvariable=self.language_var,
@@ -161,20 +248,7 @@ class SettingsTab(ttk.Frame):
             sticky=tk.W,
             pady=5,
         )
-        raw_asr = get_setting("asr_audio_preprocess")
-        asr_norm = normalize_asr_preprocess_preset(raw_asr)
-        if raw_asr is not None and str(raw_asr).strip() and str(raw_asr).strip().lower() != asr_norm:
-            # Legacy invalid → off; log-friendly warning via status bar if available
-            try:
-                if hasattr(self.app, "log"):
-                    self.app.log(
-                        f"⚠️ asr_audio_preprocess legado '{raw_asr}' normalizado para '{asr_norm}'"
-                    )
-            except Exception:
-                pass
-        self.asr_preprocess_var = tk.StringVar(
-            value=ASR_PREPROCESS_LABEL.get(asr_norm, "Desligado")
-        )
+        self.asr_preprocess_var = tk.StringVar(value=initial["asr_preprocess_var"])
         asr_combo = ttk.Combobox(
             transcription_frame,
             textvariable=self.asr_preprocess_var,
@@ -198,7 +272,7 @@ class SettingsTab(ttk.Frame):
             row=2, column=0, sticky=tk.W, pady=5
         )
         self.chunk_threshold_minutes_var = tk.StringVar(
-            value=self._minutes_setting("whisper_long_audio_threshold_seconds", 600)
+            value=initial["chunk_threshold_minutes_var"]
         )
         ttk.Entry(
             transcription_frame,
@@ -209,9 +283,7 @@ class SettingsTab(ttk.Frame):
         ttk.Label(transcription_frame, text="Tamanho do pedaço (min):").grid(
             row=3, column=0, sticky=tk.W, pady=5
         )
-        self.chunk_minutes_var = tk.StringVar(
-            value=self._minutes_setting("whisper_chunk_seconds", 300)
-        )
+        self.chunk_minutes_var = tk.StringVar(value=initial["chunk_minutes_var"])
         ttk.Entry(
             transcription_frame,
             textvariable=self.chunk_minutes_var,
@@ -221,9 +293,7 @@ class SettingsTab(ttk.Frame):
         ttk.Label(transcription_frame, text="Sobreposição (s):").grid(
             row=4, column=0, sticky=tk.W, pady=5
         )
-        self.chunk_overlap_var = tk.StringVar(
-            value=get_setting("whisper_chunk_overlap_seconds") or "5"
-        )
+        self.chunk_overlap_var = tk.StringVar(value=initial["chunk_overlap_var"])
         ttk.Entry(
             transcription_frame,
             textvariable=self.chunk_overlap_var,
@@ -231,7 +301,7 @@ class SettingsTab(ttk.Frame):
         ).grid(row=4, column=1, sticky=tk.W, padx=5, pady=5)
 
         self.prefer_silence_chunks_var = tk.BooleanVar(
-            value=get_setting("whisper_prefer_silence_chunks") != "0"
+            value=initial["prefer_silence_chunks_var"]
         )
         prefer_silence = ttk.Checkbutton(
             transcription_frame,
@@ -245,9 +315,7 @@ class SettingsTab(ttk.Frame):
             "ao corte nominal, preservando a duração máxima configurada.",
         )
 
-        self.vad_enabled_var = tk.BooleanVar(
-            value=get_setting("whisper_vad_enabled") != "0"
-        )
+        self.vad_enabled_var = tk.BooleanVar(value=initial["vad_enabled_var"])
         vad_check = ttk.Checkbutton(
             transcription_frame,
             text="Ativar VAD do whisper.cpp",
@@ -263,7 +331,7 @@ class SettingsTab(ttk.Frame):
         ttk.Label(transcription_frame, text="Modelo VAD:").grid(
             row=7, column=0, sticky=tk.W, pady=5
         )
-        self.vad_model_var = tk.StringVar(value=get_setting("whisper_vad_model") or "")
+        self.vad_model_var = tk.StringVar(value=initial["vad_model_var"])
         ttk.Entry(
             transcription_frame,
             textvariable=self.vad_model_var,
@@ -275,25 +343,21 @@ class SettingsTab(ttk.Frame):
             width=12,
             command=lambda: self._browse_file(
                 self.vad_model_var,
-                [("Modelo VAD", "*.bin"), ("Todos", "*.*")],
+                [("Modelo VAD", ("*.bin", "*.BIN")), ("Todos", "*")],
             ),
         ).grid(row=7, column=2, pady=5)
 
         ttk.Label(transcription_frame, text="Máx. contexto (-1=padrão, 0=sem):").grid(
             row=8, column=0, sticky=tk.W, pady=5
         )
-        self.max_context_var = tk.StringVar(
-            value=get_setting("whisper_max_context") or "0"
-        )
+        self.max_context_var = tk.StringVar(value=initial["max_context_var"])
         ttk.Entry(
             transcription_frame,
             textvariable=self.max_context_var,
             width=10,
         ).grid(row=8, column=1, sticky=tk.W, padx=5, pady=5)
 
-        self.suppress_nst_var = tk.BooleanVar(
-            value=get_setting("whisper_suppress_nst") != "0"
-        )
+        self.suppress_nst_var = tk.BooleanVar(value=initial["suppress_nst_var"])
         ttk.Checkbutton(
             transcription_frame,
             text="Suprimir tokens sem fala (--suppress-nst)",
@@ -310,7 +374,7 @@ class SettingsTab(ttk.Frame):
         ttk.Label(performance_frame, text="Threads (0=auto):").grid(
             row=0, column=0, sticky=tk.W, pady=5
         )
-        self.threads_var = tk.StringVar(value=get_setting("whisper_threads"))
+        self.threads_var = tk.StringVar(value=initial["threads_var"])
         ttk.Entry(performance_frame, textvariable=self.threads_var, width=10).grid(
             row=0, column=1, sticky=tk.W, padx=5, pady=5
         )
@@ -318,7 +382,7 @@ class SettingsTab(ttk.Frame):
         ttk.Label(performance_frame, text="Beam size:").grid(
             row=1, column=0, sticky=tk.W, pady=5
         )
-        self.beam_var = tk.StringVar(value=get_setting("whisper_beam_size"))
+        self.beam_var = tk.StringVar(value=initial["beam_var"])
         ttk.Entry(performance_frame, textvariable=self.beam_var, width=10).grid(
             row=1, column=1, sticky=tk.W, padx=5, pady=5
         )
@@ -326,29 +390,35 @@ class SettingsTab(ttk.Frame):
         ttk.Label(performance_frame, text="Best of:").grid(
             row=2, column=0, sticky=tk.W, pady=5
         )
-        self.best_of_var = tk.StringVar(value=get_setting("whisper_best_of"))
+        self.best_of_var = tk.StringVar(value=initial["best_of_var"])
         ttk.Entry(performance_frame, textvariable=self.best_of_var, width=10).grid(
             row=2, column=1, sticky=tk.W, padx=5, pady=5
         )
 
-        self.use_gpu_var = tk.BooleanVar(value=get_setting("whisper_use_gpu") == "1")
+        self.use_gpu_var = tk.BooleanVar(value=initial["use_gpu_var"])
         ttk.Checkbutton(
             performance_frame,
-            text="Usar GPU (CUDA) se disponivel",
+            text="Usar GPU (CUDA) quando disponível",
             variable=self.use_gpu_var,
         ).grid(row=3, column=0, columnspan=2, sticky=tk.W, pady=(8, 0))
+
+        ttk.Label(
+            performance_frame,
+            text="O dispositivo será identificado durante a transcrição. Desmarque para solicitar CPU.",
+            wraplength=550,
+        ).grid(row=4, column=0, columnspan=2, sticky=tk.W)
 
         options_frame = ttk.LabelFrame(scrollable_frame, text="Opcoes", padding=15)
         options_frame.pack(fill=tk.X, padx=10, pady=10)
 
-        self.keep_audio_var = tk.BooleanVar(value=get_setting("keep_audio") == "1")
+        self.keep_audio_var = tk.BooleanVar(value=initial["keep_audio_var"])
         ttk.Checkbutton(
             options_frame,
             text="Manter arquivos de audio apos transcricao",
             variable=self.keep_audio_var,
         ).pack(anchor=tk.W)
 
-        self.keep_video_var = tk.BooleanVar(value=get_setting("keep_video") == "1")
+        self.keep_video_var = tk.BooleanVar(value=initial["keep_video_var"])
         ttk.Checkbutton(
             options_frame,
             text="Manter video original (MP4)",
@@ -356,7 +426,7 @@ class SettingsTab(ttk.Frame):
         ).pack(anchor=tk.W, pady=(5, 0))
 
         self.video_best_quality_var = tk.BooleanVar(
-            value=get_setting("video_download_best_quality") == "1"
+            value=initial["video_best_quality_var"]
         )
         chk_best = ttk.Checkbutton(
             options_frame,
@@ -373,7 +443,7 @@ class SettingsTab(ttk.Frame):
         )
 
         self.audio_best_quality_var = tk.BooleanVar(
-            value=get_setting("audio_download_best_quality") == "1"
+            value=initial["audio_best_quality_var"]
         )
         chk_audio_best = ttk.Checkbutton(
             options_frame,
@@ -393,7 +463,7 @@ class SettingsTab(ttk.Frame):
         notification_frame = ttk.Frame(options_frame)
         notification_frame.pack(anchor=tk.W, pady=(5, 0), fill=tk.X)
 
-        self.notifications_var = tk.BooleanVar(value=get_setting("notifications_enabled") == "1")
+        self.notifications_var = tk.BooleanVar(value=initial["notifications_var"])
         ttk.Checkbutton(
             notification_frame,
             text="Ativar notificacoes de desktop",
@@ -409,7 +479,7 @@ class SettingsTab(ttk.Frame):
         btn_test_notif.pack(side=tk.LEFT, padx=(10, 0))
         ToolTip(btn_test_notif, "Enviar notificacao de teste")
 
-        self.streaming_var = tk.BooleanVar(value=get_setting("use_streaming_pipeline") == "1")
+        self.streaming_var = tk.BooleanVar(value=initial["streaming_var"])
         ttk.Checkbutton(
             options_frame,
             text="Pipeline de Streaming (download + conversão paralelos - mais rápido)",
@@ -417,17 +487,9 @@ class SettingsTab(ttk.Frame):
         ).pack(anchor=tk.W, pady=(5, 0))
 
         ttk.Label(options_frame, text="Tema:").pack(anchor=tk.W, pady=(10, 0))
-        from gui.themes import THEME_DARK, THEME_LIGHT, normalize_theme_name
+        from gui.themes import THEME_DARK, THEME_LIGHT
 
-        stored_theme = get_setting("theme") or THEME_LIGHT
-        mode = normalize_theme_name(stored_theme)
-        if mode == "dark":
-            display_theme = THEME_DARK
-        elif mode == "light":
-            display_theme = THEME_LIGHT
-        else:
-            display_theme = stored_theme
-        self.theme_var = tk.StringVar(value=display_theme)
+        self.theme_var = tk.StringVar(value=initial["theme_var"])
 
         # Polished light/dark first, then native ttk themes
         native_themes = [t for t in self.style.theme_names() if t not in ("clam",)]
@@ -449,13 +511,13 @@ class SettingsTab(ttk.Frame):
         ollama_frame.pack(fill=tk.X, padx=10, pady=10)
 
         ttk.Label(ollama_frame, text="URL Servidor:").grid(row=0, column=0, sticky=tk.W, pady=5)
-        self.ollama_url_var = tk.StringVar(value=get_setting("ollama_url"))
+        self.ollama_url_var = tk.StringVar(value=initial["ollama_url_var"])
         ttk.Entry(ollama_frame, textvariable=self.ollama_url_var, width=40).grid(
             row=0, column=1, sticky=tk.W, padx=5, pady=5
         )
 
         ttk.Label(ollama_frame, text="Modelo:").grid(row=1, column=0, sticky=tk.W, pady=5)
-        self.ollama_model_var = tk.StringVar(value=get_setting("ollama_model"))
+        self.ollama_model_var = tk.StringVar(value=initial["ollama_model_var"])
         ttk.Entry(ollama_frame, textvariable=self.ollama_model_var, width=20).grid(
             row=1, column=1, sticky=tk.W, padx=5, pady=5
         )
@@ -464,7 +526,7 @@ class SettingsTab(ttk.Frame):
             row=2, column=0, sticky=tk.W, pady=5
         )
         self.transcript_improvement_model_var = tk.StringVar(
-            value=get_setting("transcript_improvement_model") or "phi4-mini:latest"
+            value=initial["transcript_improvement_model_var"]
         )
         improvement_model_entry = ttk.Entry(
             ollama_frame,
@@ -485,7 +547,7 @@ class SettingsTab(ttk.Frame):
         )
         memory_frame.pack(fill=tk.X, padx=10, pady=10)
 
-        self.rag_enabled_var = tk.BooleanVar(value=get_setting("rag_enabled") != "0")
+        self.rag_enabled_var = tk.BooleanVar(value=initial["rag_enabled_var"])
         ttk.Checkbutton(
             memory_frame,
             text="Habilitar memoria LTM",
@@ -493,9 +555,7 @@ class SettingsTab(ttk.Frame):
         ).grid(row=0, column=0, columnspan=2, sticky=tk.W, pady=3)
 
         ttk.Label(memory_frame, text="Provider embed:").grid(row=1, column=0, sticky=tk.W, pady=3)
-        self.rag_provider_var = tk.StringVar(
-            value=get_setting("rag_embedding_provider") or "hash"
-        )
+        self.rag_provider_var = tk.StringVar(value=initial["rag_provider_var"])
         ttk.Combobox(
             memory_frame,
             textvariable=self.rag_provider_var,
@@ -505,15 +565,13 @@ class SettingsTab(ttk.Frame):
         ).grid(row=1, column=1, sticky=tk.W, padx=5, pady=3)
 
         ttk.Label(memory_frame, text="Modelo embed:").grid(row=2, column=0, sticky=tk.W, pady=3)
-        self.rag_model_var = tk.StringVar(
-            value=get_setting("rag_embedding_model") or "embeddinggemma"
-        )
+        self.rag_model_var = tk.StringVar(value=initial["rag_model_var"])
         ttk.Entry(memory_frame, textvariable=self.rag_model_var, width=24).grid(
             row=2, column=1, sticky=tk.W, padx=5, pady=3
         )
 
         ttk.Label(memory_frame, text="CLI rag-sqlite:").grid(row=3, column=0, sticky=tk.W, pady=3)
-        self.rag_cli_var = tk.StringVar(value=get_setting("rag_sqlite_cli") or "rag-sqlite")
+        self.rag_cli_var = tk.StringVar(value=initial["rag_cli_var"])
         ttk.Entry(memory_frame, textvariable=self.rag_cli_var, width=24).grid(
             row=3, column=1, sticky=tk.W, padx=5, pady=3
         )
@@ -688,8 +746,8 @@ class SettingsTab(ttk.Frame):
 
     def _save_settings(self):
         try:
-            threshold_seconds = int(float(self.chunk_threshold_minutes_var.get()) * 60)
-            chunk_seconds = int(float(self.chunk_minutes_var.get()) * 60)
+            threshold_seconds = round(float(self.chunk_threshold_minutes_var.get()) * 60)
+            chunk_seconds = round(float(self.chunk_minutes_var.get()) * 60)
             overlap_seconds = int(float(self.chunk_overlap_var.get()))
             max_context = int(self.max_context_var.get().strip() or "-1")
             if threshold_seconds <= 0 or chunk_seconds <= 0:
@@ -702,53 +760,56 @@ class SettingsTab(ttk.Frame):
             messagebox.showerror("Configuração inválida", str(exc))
             return
 
-        set_setting("ffmpeg_path", self.ffmpeg_var.get())
-        set_setting("whisper_cli", self.whisper_cli_var.get())
-        set_setting("whisper_model", self.whisper_model_var.get())
-        set_setting("output_dir", self.output_dir_var.get())
-        set_setting("cookies_path", self.cookies_var.get())
-        set_setting("whisper_language", self.language_var.get())
         asr_label = self.asr_preprocess_var.get()
         asr_value = ASR_PREPROCESS_UI.get(asr_label, "off")
-        set_setting("asr_audio_preprocess", normalize_asr_preprocess_preset(asr_value))
-        set_setting("whisper_long_audio_threshold_seconds", str(threshold_seconds))
-        set_setting("whisper_chunk_seconds", str(chunk_seconds))
-        set_setting("whisper_chunk_overlap_seconds", str(overlap_seconds))
-        set_setting(
-            "whisper_prefer_silence_chunks",
-            "1" if self.prefer_silence_chunks_var.get() else "0",
-        )
-        set_setting("whisper_vad_enabled", "1" if self.vad_enabled_var.get() else "0")
-        set_setting("whisper_vad_model", self.vad_model_var.get().strip())
-        set_setting("whisper_max_context", str(max_context))
-        set_setting("whisper_suppress_nst", "1" if self.suppress_nst_var.get() else "0")
-        set_setting("keep_audio", "1" if self.keep_audio_var.get() else "0")
-        set_setting("keep_video", "1" if self.keep_video_var.get() else "0")
-        set_setting(
-            "video_download_best_quality",
-            "1" if self.video_best_quality_var.get() else "0",
-        )
-        set_setting(
-            "audio_download_best_quality",
-            "1" if self.audio_best_quality_var.get() else "0",
-        )
-        set_setting("whisper_threads", self.threads_var.get().strip() or "0")
-        set_setting("whisper_beam_size", self.beam_var.get().strip() or "1")
-        set_setting("whisper_best_of", self.best_of_var.get().strip() or "1")
-        set_setting("whisper_use_gpu", "1" if self.use_gpu_var.get() else "0")
-        set_setting("theme", self.theme_var.get())
-        set_setting("notifications_enabled", "1" if self.notifications_var.get() else "0")
-        set_setting("use_streaming_pipeline", "1" if self.streaming_var.get() else "0")
-        set_setting("ollama_url", self.ollama_url_var.get())
-        set_setting("ollama_model", self.ollama_model_var.get())
-        set_setting(
-            "transcript_improvement_model",
-            self.transcript_improvement_model_var.get().strip() or "phi4-mini:latest",
-        )
-        set_setting("rag_enabled", "1" if self.rag_enabled_var.get() else "0")
-        set_setting("rag_embedding_provider", self.rag_provider_var.get().strip() or "hash")
-        set_setting("rag_embedding_model", self.rag_model_var.get().strip() or "embeddinggemma")
-        set_setting("rag_sqlite_cli", self.rag_cli_var.get().strip() or "rag-sqlite")
+        updates = {
+            "ffmpeg_path": self.ffmpeg_var.get(),
+            "whisper_cli": self.whisper_cli_var.get(),
+            "whisper_model": self.whisper_model_var.get(),
+            "output_dir": self.output_dir_var.get(),
+            "cookies_path": self.cookies_var.get(),
+            "whisper_language": self.language_var.get(),
+            "asr_audio_preprocess": normalize_asr_preprocess_preset(asr_value),
+            "whisper_long_audio_threshold_seconds": str(threshold_seconds),
+            "whisper_chunk_seconds": str(chunk_seconds),
+            "whisper_chunk_overlap_seconds": str(overlap_seconds),
+            "whisper_prefer_silence_chunks": (
+                "1" if self.prefer_silence_chunks_var.get() else "0"
+            ),
+            "whisper_vad_enabled": "1" if self.vad_enabled_var.get() else "0",
+            "whisper_vad_model": self.vad_model_var.get().strip(),
+            "whisper_max_context": str(max_context),
+            "whisper_suppress_nst": "1" if self.suppress_nst_var.get() else "0",
+            "keep_audio": "1" if self.keep_audio_var.get() else "0",
+            "keep_video": "1" if self.keep_video_var.get() else "0",
+            "video_download_best_quality": (
+                "1" if self.video_best_quality_var.get() else "0"
+            ),
+            "audio_download_best_quality": (
+                "1" if self.audio_best_quality_var.get() else "0"
+            ),
+            "whisper_threads": self.threads_var.get().strip() or "0",
+            "whisper_beam_size": self.beam_var.get().strip() or "1",
+            "whisper_best_of": self.best_of_var.get().strip() or "1",
+            "whisper_use_gpu": "1" if self.use_gpu_var.get() else "0",
+            "theme": self.theme_var.get(),
+            "notifications_enabled": "1" if self.notifications_var.get() else "0",
+            "use_streaming_pipeline": "1" if self.streaming_var.get() else "0",
+            "ollama_url": self.ollama_url_var.get(),
+            "ollama_model": self.ollama_model_var.get(),
+            "transcript_improvement_model": (
+                self.transcript_improvement_model_var.get().strip() or "phi4-mini:latest"
+            ),
+            "rag_enabled": "1" if self.rag_enabled_var.get() else "0",
+            "rag_embedding_provider": self.rag_provider_var.get().strip() or "hash",
+            "rag_embedding_model": self.rag_model_var.get().strip() or "embeddinggemma",
+            "rag_sqlite_cli": self.rag_cli_var.get().strip() or "rag-sqlite",
+        }
+        try:
+            set_settings_bulk(updates)
+        except Exception as exc:
+            messagebox.showerror("Erro ao salvar configuracoes", str(exc))
+            return
 
         messagebox.showinfo("Sucesso", "Configuracoes salvas!")
     
@@ -859,16 +920,78 @@ class SettingsTab(ttk.Frame):
             messagebox.showerror("Erro no backup", str(exc))
 
     def _restore_database(self):
+        if hasattr(self.app, "_is_busy"):
+            try:
+                if self.app._is_busy():
+                    messagebox.showwarning(
+                        "Restauração bloqueada",
+                        "Não é possível restaurar o backup enquanto houver trabalho ativo ou na fila.",
+                    )
+                    return
+            except Exception as exc:
+                if _is_busy_or_locked_error(exc):
+                    messagebox.showwarning(
+                        "Restauração bloqueada",
+                        "O banco de dados está ocupado no momento. Tente novamente quando não houver operações em andamento.",
+                    )
+                    return
+                if not _is_corrupt_db_error(exc):
+                    messagebox.showerror("Erro ao verificar trabalhos ativos", str(exc))
+                    return
+                # If the live DB is corrupted, continue so the user can choose a backup
+                # and explicitly confirm preserving the damaged file and restoring.
+
         backup_path = filedialog.askopenfilename(
-            filetypes=[("Banco SQLite", "*.db"), ("Todos", "*.*")]
+            filetypes=[("Banco SQLite", ("*.db", "*.DB")), ("Todos", "*")]
         )
         if not backup_path:
             return
+        restored = False
+        success_msg = "Backup restaurado."
         try:
-            restore_database(backup_path)
-            messagebox.showinfo("Sucesso", "Backup restaurado.")
+            restore_database_guarded(backup_path)
+            restored = True
+        except CorruptDatabaseError as exc:
+            confirmed = messagebox.askyesno(
+                "Banco atual danificado",
+                f"{exc}\n\n"
+                "Não é possível verificar trabalhos ativos.\n"
+                "Deseja guardar o arquivo danificado com outro nome e restaurar o backup selecionado?",
+            )
+            if not confirmed:
+                return
+            try:
+                restore_database_guarded(backup_path, allow_corrupt_destination=True)
+                restored = True
+                success_msg = (
+                    "Backup restaurado. O arquivo danificado foi preservado com outro nome."
+                )
+            except ActiveWorkError as inner_exc:
+                messagebox.showwarning("Restauração bloqueada", str(inner_exc))
+                return
+            except Exception as inner_exc:
+                messagebox.showerror("Erro no restore", str(inner_exc))
+                return
+        except ActiveWorkError as exc:
+            messagebox.showwarning("Restauração bloqueada", str(exc))
+            return
         except Exception as exc:
             messagebox.showerror("Erro no restore", str(exc))
+            return
+
+        if not restored:
+            return
+
+        try:
+            self._reload_from_database()
+        except Exception as exc:
+            messagebox.showwarning(
+                "Backup restaurado com aviso",
+                f"O backup foi restaurado, mas não foi possível recarregar as configurações na tela:\n{exc}",
+            )
+            return
+
+        messagebox.showinfo("Sucesso", success_msg)
 
     def _rag_health(self):
         import threading

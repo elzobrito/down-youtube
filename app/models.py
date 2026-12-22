@@ -2,12 +2,30 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
+from app.job_options import sanitize_options_for_display
 
-JOB_STATUSES = frozenset({"queued", "running", "done", "failed", "cancelled"})
+
+JOB_STATUSES = frozenset({"draft", "queued", "running", "done", "failed", "cancelled"})
+BATCH_STATES = frozenset({"active", "paused", "cancelled"})
+
+
+@dataclass
+class Batch:
+    id: str
+    title: Optional[str] = None
+    state: str = "active"  # active | paused | cancelled
+    created_at: Optional[datetime] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        data = asdict(self)
+        val = data.get("created_at")
+        if isinstance(val, datetime):
+            data["created_at"] = val.isoformat()
+        return data
 
 
 @dataclass
@@ -27,14 +45,45 @@ class Job:
     started_at: Optional[datetime] = None
     finished_at: Optional[datetime] = None
     options: Optional[Dict[str, Any]] = None
+    kind: str = "transcribe"
+    contract_version: int = 1
+    executor_pid: Optional[int] = None
+    executor_started_at: Optional[str] = None
+    cancel_requested_at: Optional[datetime] = None
+    compatibility_notice: Optional[str] = None
+    batch_id: Optional[str] = None
+    position: Optional[int] = None
+    attempt: int = 1
+    outcome: Optional[str] = None
+    paused_at: Optional[datetime] = None
+    legacy_queue_id: Optional[int] = None
+    child_pid: Optional[int] = None
+    child_started_at: Optional[str] = None
+
+    # Internal snapshot metadata, intentionally absent from CLI/API responses.
+    log_position: Optional[int] = None
+    log_pending: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         data = asdict(self)
-        for key in ("created_at", "started_at", "finished_at"):
+        data.pop("log_position")
+        data.pop("log_pending")
+        if isinstance(data.get("options"), dict):
+            data["options"] = sanitize_options_for_display(data["options"])
+        for key in ("created_at", "started_at", "finished_at", "cancel_requested_at", "paused_at"):
             val = data.get(key)
             if isinstance(val, datetime):
                 data[key] = val.isoformat()
         return data
+
+
+def batch_from_row(row) -> Batch:
+    return Batch(
+        id=row[0],
+        title=row[1],
+        state=row[2] or "active",
+        created_at=row[3] if len(row) > 3 else None,
+    )
 
 
 def job_from_row(row) -> Job:
@@ -45,7 +94,12 @@ def job_from_row(row) -> Job:
       5 progress_json, 6 log_tail, 7 error_message,
       8 result_transcription_id, 9 result_video_id,
       10 created_at, 11 started_at, 12 finished_at, 13 result_json (optional),
-      14 worker_id, 15 heartbeat_at, 16 options_json (optional)
+      14 worker_id, 15 heartbeat_at, 16 options_json (optional),
+      17 log_position (optional),
+      18 kind, 19 contract_version, 20 executor_pid, 21 executor_started_at,
+      22 cancel_requested_at,
+      23 batch_id, 24 position, 25 attempt, 26 outcome, 27 paused_at,
+      28 legacy_queue_id
     """
     import json
 
@@ -85,6 +139,7 @@ def job_from_row(row) -> Job:
         expanded_count=row[4] or 0,
         progress=progress,
         log_tail=row[6] or "",
+        log_position=row[17] if len(row) > 17 else None,
         error_message=row[7],
         result_transcription_id=row[8],
         result_video_id=row[9],
@@ -93,4 +148,17 @@ def job_from_row(row) -> Job:
         started_at=row[11],
         finished_at=row[12],
         options=options,
+        kind=(row[18] if len(row) > 18 and row[18] else "transcribe"),
+        contract_version=(int(row[19]) if len(row) > 19 and row[19] is not None else 1),
+        executor_pid=(row[20] if len(row) > 20 else None),
+        executor_started_at=(row[21] if len(row) > 21 else None),
+        cancel_requested_at=(row[22] if len(row) > 22 else None),
+        batch_id=(row[23] if len(row) > 23 else None),
+        position=(int(row[24]) if len(row) > 24 and row[24] is not None else None),
+        attempt=(int(row[25]) if len(row) > 25 and row[25] is not None else 1),
+        outcome=(row[26] if len(row) > 26 else None),
+        paused_at=(row[27] if len(row) > 27 else None),
+        legacy_queue_id=(int(row[28]) if len(row) > 28 and row[28] is not None else None),
+        child_pid=(int(row[29]) if len(row) > 29 and row[29] is not None else None),
+        child_started_at=(row[30] if len(row) > 30 else None),
     )

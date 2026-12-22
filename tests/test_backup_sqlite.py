@@ -87,3 +87,97 @@ def test_restore_replaces_destination(live_db):
     names = [r[0] for r in conn.execute("SELECT name FROM items ORDER BY id")]
     conn.close()
     assert names == ["alpha", "beta"]
+
+
+def test_failed_backup_leaves_no_file_and_keeps_the_previous_one(live_db, monkeypatch):
+    from utils import backup
+
+    db_path, _open_conn, dest = live_db
+    good = backup.backup_database(dest, source_path=db_path, filename="a.db")
+    before = good.read_bytes()
+    monkeypatch.setattr(backup, "quick_check", lambda path: "danificado")
+    with pytest.raises(backup.BackupCheckError):
+        backup.backup_database(dest, source_path=db_path, filename="a.db")
+    assert good.read_bytes() == before
+    assert sorted(p.name for p in dest.iterdir()) == ["a.db", "a.db.meta.json"]
+
+
+@pytest.fixture
+def app_db(tmp_path, monkeypatch):
+    import config
+    from database import init_database, set_setting
+
+    monkeypatch.setenv(config.DATA_DIR_ENV_VAR, str(tmp_path / "iso"))
+    config.Config._instance = None
+    init_database()
+    set_setting("ollama_model", "antigo")
+    yield tmp_path, Path(config.Config().db_path)
+    config.Config._instance = None
+
+
+def _model(path):
+    conn = sqlite3.connect(str(path))
+    try:
+        return conn.execute("SELECT value FROM settings WHERE key='ollama_model'").fetchone()[0]
+    finally:
+        conn.close()
+
+
+def test_restore_keeps_a_usable_copy_of_the_current_database(app_db):
+    from app.settings import restore_keeping_copy, save_settings
+    from utils.backup import backup_database
+
+    folder, live = app_db
+    old = backup_database(folder / "fora")
+    save_settings({"ollama_model": "atual"})
+    copy = restore_keeping_copy(str(old))
+    assert (_model(live), _model(copy)) == ("antigo", "atual")
+    # A cópia volta no mesmo processo, sem herdar a marca de manutenção.
+    restore_keeping_copy(str(copy))
+    assert _model(live) == "atual"
+    save_settings({"ollama_model": "gravável"})
+
+
+def test_restore_refusals_change_nothing(app_db, monkeypatch):
+    from app import jobs, settings
+    from utils.backup import backup_database
+
+    folder, live = app_db
+    backups = folder / "iso" / "backups"
+    other = folder / "outro.db"
+    other.write_bytes(b"isto nao e um banco" * 100)
+    for path in (other, folder / "nada.db"):
+        with pytest.raises(ValueError, match="não é um backup"):
+            settings.restore_keeping_copy(str(path))
+    good = backup_database(folder / "fora")
+    settings.save_settings({"ollama_model": "atual"})
+
+    def full(*args, **options):
+        raise OSError(28, "No space left on device")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(settings, "backup_database", full)
+        with pytest.raises(OSError):
+            settings.restore_keeping_copy(str(good))
+    jobs.create_job(url="https://exemplo.org/v", auto_start=False)
+    with pytest.raises(settings.ActiveWorkError):
+        settings.restore_keeping_copy(str(good))
+    assert _model(live) == "atual" and not list(backups.glob("*.bak-*"))
+
+
+def test_damaged_database_needs_consent_and_is_kept(app_db):
+    from app import settings
+    from utils.backup import backup_database
+
+    folder, live = app_db
+    good = backup_database(folder / "fora")
+    # Dano só no meio do arquivo: o cabeçalho e a consulta de trabalhos ainda respondem.
+    size = live.stat().st_size
+    with live.open("r+b") as handle:
+        handle.seek(size - 8192)
+        handle.write(b"\xff" * 8192)
+    damaged = live.read_bytes()
+    with pytest.raises(settings.CorruptDatabaseError):
+        settings.restore_keeping_copy(str(good))
+    copy = settings.restore_keeping_copy(str(good), allow_corrupt_destination=True)
+    assert _model(live) == "antigo" and copy.read_bytes()[-8192:] == damaged[-8192:]

@@ -45,6 +45,26 @@ def test_normalize_preset_invalid_to_off():
     assert normalize_asr_preprocess_preset("SPEECH") == "speech"
 
 
+class _FakePopen:
+    def __init__(self, returncode: int = 0, stderr_text: str = "", stderr_file=None):
+        self.returncode = returncode
+        if stderr_file is not None and stderr_text:
+            stderr_file.write(stderr_text.encode("utf-8"))
+            stderr_file.flush()
+
+    def poll(self):
+        return self.returncode
+
+    def wait(self, timeout=None):
+        return self.returncode
+
+    def terminate(self):
+        pass
+
+    def kill(self):
+        pass
+
+
 def test_off_no_ffmpeg_same_path_and_hashes(tmp_path, monkeypatch):
     wav = tmp_path / "work.wav"
     _write_pcm16_mono_wav(wav)
@@ -55,7 +75,7 @@ def test_off_no_ffmpeg_same_path_and_hashes(tmp_path, monkeypatch):
         called.append(1)
         raise AssertionError("FFmpeg must not run for off")
 
-    monkeypatch.setattr(subprocess, "run", boom)
+    monkeypatch.setattr(subprocess, "Popen", boom)
     proc = AudioProcessor(ffmpeg_path="ffmpeg-fake")
     result = proc.preprocess_for_asr(str(wav), "off")
     assert result.path == str(wav)
@@ -74,20 +94,14 @@ def test_light_command_contains_expected_filters(tmp_path, monkeypatch):
     _write_pcm16_mono_wav(wav)
     captured = {}
 
-    def fake_run(cmd, **kwargs):
+    def fake_popen(cmd, **kwargs):
         captured["cmd"] = list(cmd)
         # Write valid 16k mono pcm to the output path (last arg)
         out = Path(cmd[-1])
         _write_pcm16_mono_wav(out, seconds=0.2)
+        return _FakePopen(returncode=0, stderr_text="", stderr_file=kwargs.get("stderr"))
 
-        class R:
-            returncode = 0
-            stderr = ""
-            stdout = ""
-
-        return R()
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
     proc = AudioProcessor(ffmpeg_path="/bin/ffmpeg-mock")
     result = proc.preprocess_for_asr(str(wav), "light")
     assert result.applied_preset == "light"
@@ -115,25 +129,17 @@ def test_speech_fallback_to_light(tmp_path, monkeypatch):
     _write_pcm16_mono_wav(wav)
     calls = []
 
-    def fake_run(cmd, **kwargs):
+    def fake_popen(cmd, **kwargs):
         af = cmd[cmd.index("-af") + 1]
         calls.append(af)
         out = Path(cmd[-1])
-
-        class R:
-            stderr = ""
-            stdout = ""
-
         if "afftdn" in af:
-            R.returncode = 1
-            R.stderr = "afftdn not found"
-            return R()
+            return _FakePopen(returncode=1, stderr_text="afftdn not found", stderr_file=kwargs.get("stderr"))
         # light succeeds
         _write_pcm16_mono_wav(out, seconds=0.2)
-        R.returncode = 0
-        return R()
+        return _FakePopen(returncode=0, stderr_text="", stderr_file=kwargs.get("stderr"))
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
     proc = AudioProcessor()
     result = proc.preprocess_for_asr(str(wav), "speech")
     assert len(calls) == 2
@@ -141,7 +147,7 @@ def test_speech_fallback_to_light(tmp_path, monkeypatch):
     assert "loudnorm" in calls[1]
     assert result.requested_preset == "speech"
     assert result.applied_preset == "light"
-    assert result.fallback_reason
+    assert result.fallback_reason and "afftdn not found" in result.fallback_reason
     assert result.filter_graph == ASR_PREPROCESS_PRESETS["light"]
 
 
@@ -151,15 +157,10 @@ def test_light_failure_keeps_original(tmp_path, monkeypatch):
     original = wav.read_bytes()
     original_hash = AudioProcessor.sha256_file(str(wav))
 
-    def fake_run(cmd, **kwargs):
-        class R:
-            returncode = 1
-            stderr = "loudnorm explode"
-            stdout = ""
+    def fake_popen(cmd, **kwargs):
+        return _FakePopen(returncode=1, stderr_text="loudnorm explode", stderr_file=kwargs.get("stderr"))
 
-        return R()
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
     proc = AudioProcessor()
     result = proc.preprocess_for_asr(str(wav), "light")
     assert result.applied_preset == "off"
@@ -167,7 +168,7 @@ def test_light_failure_keeps_original(tmp_path, monkeypatch):
     assert result.audio_hash == original_hash
     assert result.source_audio_hash == original_hash
     assert wav.read_bytes() == original
-    assert result.fallback_reason
+    assert result.fallback_reason and "loudnorm explode" in result.fallback_reason
 
 
 def test_invalid_output_not_replaced(tmp_path, monkeypatch):
@@ -175,18 +176,12 @@ def test_invalid_output_not_replaced(tmp_path, monkeypatch):
     _write_pcm16_mono_wav(wav)
     original = wav.read_bytes()
 
-    def fake_run(cmd, **kwargs):
+    def fake_popen(cmd, **kwargs):
         out = Path(cmd[-1])
         out.write_bytes(b"not-a-wav")
+        return _FakePopen(returncode=0, stderr_text="", stderr_file=kwargs.get("stderr"))
 
-        class R:
-            returncode = 0
-            stderr = ""
-            stdout = ""
-
-        return R()
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
     proc = AudioProcessor()
     result = proc.preprocess_for_asr(str(wav), "light")
     assert result.applied_preset == "off"
@@ -203,7 +198,7 @@ def test_cancel_before_ffmpeg(tmp_path, monkeypatch):
         called.append(1)
         raise AssertionError("should not run")
 
-    monkeypatch.setattr(subprocess, "run", boom)
+    monkeypatch.setattr(subprocess, "Popen", boom)
     proc = AudioProcessor()
     result = proc.preprocess_for_asr(str(wav), "light", cancel_check=lambda: True)
     assert result.applied_preset == "off"
@@ -216,21 +211,15 @@ def test_temp_uses_same_directory(tmp_path, monkeypatch):
     _write_pcm16_mono_wav(wav)
     seen_out = []
 
-    def fake_run(cmd, **kwargs):
+    def fake_popen(cmd, **kwargs):
         out = Path(cmd[-1])
         seen_out.append(out)
         assert out.parent == tmp_path
         assert ".asrprep.tmp" in out.name
         _write_pcm16_mono_wav(out)
+        return _FakePopen(returncode=0, stderr_text="", stderr_file=kwargs.get("stderr"))
 
-        class R:
-            returncode = 0
-            stderr = ""
-            stdout = ""
-
-        return R()
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
     AudioProcessor().preprocess_for_asr(str(wav), "light")
     assert seen_out
     assert not any(p.exists() for p in seen_out)

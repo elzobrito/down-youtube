@@ -14,9 +14,8 @@ Rules (YT-MULTISITE-002 — non-YouTube HTTP):
 
 from __future__ import annotations
 
-import re
 from pathlib import Path
-from typing import Any, Callable, Iterable, List, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 
 UrlItem = Union[str, Tuple[Any, ...], List[Any]]
@@ -148,19 +147,139 @@ def playlist_page_url(url: str) -> str:
     return url.strip()
 
 
-def expand_playlist_entries(
+def _extract_entry_metadata(entry: Any, url: str, *, source_site: Optional[str] = None, index: Optional[int] = None) -> Dict[str, Any]:
+    """Extract available metadata dict from a yt-dlp flat playlist entry."""
+    meta: Dict[str, Any] = {"url": url}
+    if index is not None:
+        meta["playlist_index"] = index
+    if source_site:
+        meta["source_site"] = source_site
+    if not isinstance(entry, dict):
+        return meta
+    if entry.get("id"):
+        meta["video_id"] = str(entry["id"])
+    if entry.get("title"):
+        meta["title"] = str(entry["title"])
+    channel = entry.get("channel") or entry.get("uploader") or entry.get("playlist_uploader")
+    if channel:
+        meta["channel"] = str(channel)
+    if entry.get("duration") is not None:
+        try:
+            meta["duration"] = float(entry["duration"])
+        except (TypeError, ValueError):
+            pass
+    thumb = entry.get("thumbnail")
+    if not thumb and isinstance(entry.get("thumbnails"), list) and entry["thumbnails"]:
+        first_t = entry["thumbnails"][0]
+        if isinstance(first_t, dict):
+            thumb = first_t.get("url")
+    if thumb:
+        meta["thumbnail_url"] = str(thumb)
+    return meta
+
+
+_UNAVAILABLE_TITLES = {
+    "[private video]": "privado",
+    "[deleted video]": "excluído",
+    "[unavailable video]": "indisponível",
+}
+
+
+def _unavailable_reason(entry: Any) -> Optional[str]:
+    """Why a playlist entry cannot be downloaded now, or None."""
+    if not isinstance(entry, dict):
+        return None
+    if entry.get("live_status") == "is_upcoming":
+        return "ainda não estreou"
+    return _UNAVAILABLE_TITLES.get(str(entry.get("title") or "").strip().lower())
+
+
+def _collect_entries(
+    info: Dict[str, Any],
+    address: Callable[[Any], Optional[str]],
+    *,
+    source_site: Optional[str] = None,
+    details: bool = False,
+) -> List[Dict[str, Any]]:
+    """Entries in order. Repeated ones are dropped or, with ``details``, kept and marked."""
+    out: List[Dict[str, Any]] = []
+    seen = set()
+    for entry in info.get("entries") or ():
+        url = address(entry) if entry else None
+        if not url or (url in seen and not details):
+            continue
+        meta = _extract_entry_metadata(entry, url, source_site=source_site, index=len(out) + 1)
+        if details:
+            meta["duplicate"] = url in seen
+            meta["unavailable"] = _unavailable_reason(entry)
+            meta["playlist_title"] = info.get("title")
+        seen.add(url)
+        out.append(meta)
+    return out
+
+
+def _youtube_entry_url(entry: Any) -> Optional[str]:
+    if entry.get("url") and str(entry["url"]).startswith("http"):
+        u = str(entry["url"])
+        if "watch" in u or "youtu.be" in u:
+            return canonicalize_watch_url(u)
+    if entry.get("id"):
+        return f"https://www.youtube.com/watch?v={entry['id']}"
+    if entry.get("webpage_url"):
+        return canonicalize_watch_url(str(entry["webpage_url"]))
+    return None
+
+
+def video_metadata(
+    url: str,
+    *,
+    cookies_path: Optional[str] = None,
+    ydl_factory: Optional[Callable[..., Any]] = None,
+    cancel_check: Optional[Callable[[], bool]] = None,
+    timeout_seconds: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Metadata of one YouTube video, without downloading it. Raises when it is not available."""
+    from core.download_process import apply_cookies, run_ytdlp_subprocess, sanitize_cookies_text
+
+    watch = canonicalize_watch_url(url)
+    ydl_opts: dict[str, Any] = {"skip_download": True, "quiet": True, "no_warnings": True, "noplaylist": True}
+    apply_cookies(ydl_opts, cookies_path)
+    try:
+        if ydl_factory is not None:
+            with ydl_factory(ydl_opts) as ydl:
+                info = ydl.extract_info(watch, download=False)
+        else:
+            info = run_ytdlp_subprocess(
+                "extract_info", watch, ydl_opts,
+                cancel_check=cancel_check, timeout_seconds=timeout_seconds, download=False, record_in_db=True,
+            )
+    except Exception as exc:
+        raise RuntimeError(sanitize_cookies_text(str(exc), cookies_path)) from None
+    if not info:
+        raise RuntimeError("Sem informações sobre o vídeo")
+    return _extract_entry_metadata(info, watch, source_site="youtube")
+
+
+def expand_playlist_entries_with_metadata(
     url: str,
     *,
     cookies_path: Optional[str] = None,
     logger: Optional[Callable[[str], None]] = None,
     ydl_factory: Optional[Callable[..., Any]] = None,
-) -> List[str]:
-    """Expand a playlist URL into watch?v= URLs via yt-dlp flat extract.
+    cancel_check: Optional[Callable[[], bool]] = None,
+    timeout_seconds: Optional[float] = None,
+    details: bool = False,
+) -> List[Dict[str, Any]]:
+    """Expand a playlist URL into ordered item metadata dicts via yt-dlp flat extract (subprocess)."""
+    from core.download_process import (
+        DownloadSubprocessCancelled,
+        apply_cookies,
+        run_ytdlp_subprocess,
+        sanitize_cookies_text,
+    )
 
-    ``ydl_factory`` is injectable for tests: callable returning a context manager
-    with ``extract_info(url, download=False)``.
-    """
-    import yt_dlp
+    if cancel_check and cancel_check():
+        return []
 
     ydl_opts: dict[str, Any] = {
         "extract_flat": "in_playlist",
@@ -169,16 +288,26 @@ def expand_playlist_entries(
         "no_warnings": True,
         "noplaylist": False,
     }
-    if cookies_path and Path(cookies_path).exists():
-        ydl_opts["cookiefile"] = str(cookies_path)
-
-    factory = ydl_factory or (lambda opts: yt_dlp.YoutubeDL(opts))
+    apply_cookies(ydl_opts, cookies_path)
 
     try:
-        with factory(ydl_opts) as ydl:
-            info = ydl.extract_info(url, download=False)
+        if ydl_factory is not None:
+            with ydl_factory(ydl_opts) as ydl:
+                info = ydl.extract_info(url, download=False)
+        else:
+            info = run_ytdlp_subprocess(
+                "extract_info",
+                url,
+                ydl_opts,
+                cancel_check=cancel_check,
+                timeout_seconds=timeout_seconds,
+                download=False,
+                record_in_db=True,
+            )
+    except DownloadSubprocessCancelled:
+        return []
     except Exception as exc:
-        _log(logger, f"❌ Falha ao expandir playlist: {exc}")
+        _log(logger, f"❌ Falha ao expandir playlist: {sanitize_cookies_text(str(exc), cookies_path)}")
         return []
 
     if not info:
@@ -186,36 +315,41 @@ def expand_playlist_entries(
 
     entries = info.get("entries")
     if entries is None:
-        # Not a playlist — single entry
         vid = info.get("id")
         if vid:
-            return [f"https://www.youtube.com/watch?v={vid}"]
-        webpage = info.get("webpage_url") or info.get("original_url")
-        return [webpage] if webpage else [url]
+            watch = f"https://www.youtube.com/watch?v={vid}"
+            return [_extract_entry_metadata(info, watch, source_site="youtube", index=1)]
+        webpage = info.get("webpage_url") or info.get("original_url") or url
+        return [_extract_entry_metadata(info, str(webpage), source_site="youtube", index=1)]
 
-    out: List[str] = []
-    seen = set()
-    for entry in entries:
-        if not entry:
-            continue
-        watch = None
-        if entry.get("url") and str(entry["url"]).startswith("http"):
-            # flat entries sometimes give full URL or just id
-            u = str(entry["url"])
-            if "watch" in u or "youtu.be" in u:
-                watch = canonicalize_watch_url(u)
-            elif re.fullmatch(r"[\w-]{6,}", u):
-                watch = f"https://www.youtube.com/watch?v={u}"
-        if not watch and entry.get("id"):
-            watch = f"https://www.youtube.com/watch?v={entry['id']}"
-        if not watch and entry.get("webpage_url"):
-            watch = canonicalize_watch_url(str(entry["webpage_url"]))
-        if watch and watch not in seen:
-            seen.add(watch)
-            out.append(watch)
-
+    out = _collect_entries(info, _youtube_entry_url, source_site="youtube", details=details)
     _log(logger, f"📋 Playlist expandida: {len(out)} vídeo(s)")
     return out
+
+
+def expand_playlist_entries(
+    url: str,
+    *,
+    cookies_path: Optional[str] = None,
+    logger: Optional[Callable[[str], None]] = None,
+    ydl_factory: Optional[Callable[..., Any]] = None,
+    cancel_check: Optional[Callable[[], bool]] = None,
+    timeout_seconds: Optional[float] = None,
+) -> List[str]:
+    """Expand a playlist URL into watch?v= URLs via yt-dlp flat extract.
+
+    ``ydl_factory`` is injectable for tests: callable returning a context manager
+    with ``extract_info(url, download=False)``.
+    """
+    items = expand_playlist_entries_with_metadata(
+        url,
+        cookies_path=cookies_path,
+        logger=logger,
+        ydl_factory=ydl_factory,
+        cancel_check=cancel_check,
+        timeout_seconds=timeout_seconds,
+    )
+    return [item["url"] for item in items]
 
 
 def _generic_entry_url(entry: Any) -> Optional[str]:
@@ -232,25 +366,29 @@ def _generic_entry_url(entry: Any) -> Optional[str]:
     return None
 
 
-def expand_generic_entries(
+def expand_generic_entries_with_metadata(
     url: str,
     *,
     cookies_path: Optional[str] = None,
     logger: Optional[Callable[[str], None]] = None,
     ydl_factory: Optional[Callable[..., Any]] = None,
-) -> List[str]:
-    """Expand non-YouTube playlist/set/album via yt-dlp flat extract.
-
-    - Multiple entries → list of absolute entry URLs
-    - Single / no entries / extract failure → ``[original_url]`` (stable, no crash)
-
-    ``ydl_factory`` is injectable for tests (same contract as expand_playlist_entries).
-    """
+    cancel_check: Optional[Callable[[], bool]] = None,
+    timeout_seconds: Optional[float] = None,
+    details: bool = False,
+) -> List[Dict[str, Any]]:
+    """Expand non-YouTube playlist/set/album into ordered metadata dicts (subprocess)."""
     raw = (url or "").strip()
     if not raw or not is_http_url(raw):
-        return [raw] if raw else []
+        return [{"url": raw}] if raw else []
+    if cancel_check and cancel_check():
+        return []
 
-    import yt_dlp
+    from core.download_process import (
+        DownloadSubprocessCancelled,
+        apply_cookies,
+        run_ytdlp_subprocess,
+        sanitize_cookies_text,
+    )
 
     ydl_opts: dict[str, Any] = {
         "extract_flat": "in_playlist",
@@ -259,39 +397,72 @@ def expand_generic_entries(
         "no_warnings": True,
         "noplaylist": False,
     }
-    if cookies_path and Path(cookies_path).exists():
-        ydl_opts["cookiefile"] = str(cookies_path)
-
-    factory = ydl_factory or (lambda opts: yt_dlp.YoutubeDL(opts))
+    apply_cookies(ydl_opts, cookies_path)
 
     try:
-        with factory(ydl_opts) as ydl:
-            info = ydl.extract_info(raw, download=False)
+        if ydl_factory is not None:
+            with ydl_factory(ydl_opts) as ydl:
+                info = ydl.extract_info(raw, download=False)
+        else:
+            info = run_ytdlp_subprocess(
+                "extract_info",
+                raw,
+                ydl_opts,
+                cancel_check=cancel_check,
+                timeout_seconds=timeout_seconds,
+                download=False,
+                record_in_db=True,
+            )
+    except DownloadSubprocessCancelled:
+        return []
     except Exception as exc:
-        _log(logger, f"⚠️ Multi-site: falha ao inspecionar URL (mantendo original): {exc}")
-        return [raw]
+        _log(
+            logger,
+            f"⚠️ Multi-site: falha ao inspecionar URL (mantendo original): "
+            f"{sanitize_cookies_text(str(exc), cookies_path)}",
+        )
+        return [{"url": raw}]
 
     if not info:
-        return [raw]
+        return [{"url": raw}]
 
     entries = info.get("entries")
     if entries is None:
-        return [raw]
+        return [_extract_entry_metadata(info, raw)]
 
-    out: List[str] = []
-    seen = set()
-    for entry in entries:
-        eu = _generic_entry_url(entry)
-        if eu and eu not in seen:
-            seen.add(eu)
-            out.append(eu)
-
+    out = _collect_entries(info, _generic_entry_url, details=details)
     if len(out) <= 1:
-        # Single video or unresolvable entries → keep original input URL
-        return [raw]
+        return [_extract_entry_metadata(info, raw)]
 
     _log(logger, f"📋 Playlist/set multi-site expandido: {len(out)} item(ns)")
     return out
+
+
+def expand_generic_entries(
+    url: str,
+    *,
+    cookies_path: Optional[str] = None,
+    logger: Optional[Callable[[str], None]] = None,
+    ydl_factory: Optional[Callable[..., Any]] = None,
+    cancel_check: Optional[Callable[[], bool]] = None,
+    timeout_seconds: Optional[float] = None,
+) -> List[str]:
+    """Expand non-YouTube playlist/set/album via yt-dlp flat extract.
+
+    - Multiple entries → list of absolute entry URLs
+    - Single / no entries / extract failure → ``[original_url]`` (stable, no crash)
+
+    ``ydl_factory`` is injectable for tests (same contract as expand_playlist_entries).
+    """
+    items = expand_generic_entries_with_metadata(
+        url,
+        cookies_path=cookies_path,
+        logger=logger,
+        ydl_factory=ydl_factory,
+        cancel_check=cancel_check,
+        timeout_seconds=timeout_seconds,
+    )
+    return [item["url"] for item in items]
 
 
 def _unpack_item(item: UrlItem) -> Tuple[Any, str, Any]:
@@ -316,6 +487,8 @@ def expand_input_urls(
     cookies_path: Optional[str] = None,
     logger: Optional[Callable[[str], None]] = None,
     ydl_factory: Optional[Callable[..., Any]] = None,
+    cancel_check: Optional[Callable[[], bool]] = None,
+    timeout_seconds: Optional[float] = None,
 ) -> List[UrlItem]:
     """Expand mixed inputs into a flat list of processable URLs / queue tuples.
 
@@ -327,6 +500,8 @@ def expand_input_urls(
     result: List[UrlItem] = []
 
     for item in items:
+        if cancel_check and cancel_check():
+            break
         as_tuple = isinstance(item, (tuple, list))
         queue_id, url, item_type = _unpack_item(item)
         url = (url or "").strip()
@@ -349,7 +524,11 @@ def expand_input_urls(
                     cookies_path=cookies_path,
                     logger=logger,
                     ydl_factory=ydl_factory,
+                    cancel_check=cancel_check,
+                    timeout_seconds=timeout_seconds,
                 )
+                if cancel_check and cancel_check():
+                    break
                 for i, entry_url in enumerate(entries):
                     qid = queue_id if i == 0 else None
                     result.append(_pack_item(qid, entry_url, item_type, as_tuple=as_tuple))
@@ -361,8 +540,15 @@ def expand_input_urls(
 
         if kind == "playlist":
             entries = expand_playlist_entries(
-                url, cookies_path=cookies_path, logger=logger, ydl_factory=ydl_factory
+                url,
+                cookies_path=cookies_path,
+                logger=logger,
+                ydl_factory=ydl_factory,
+                cancel_check=cancel_check,
+                timeout_seconds=timeout_seconds,
             )
+            if cancel_check and cancel_check():
+                break
             if not entries:
                 _log(logger, "⚠️ Playlist sem entradas; mantendo URL original")
                 result.append(_pack_item(queue_id, url, item_type, as_tuple=as_tuple))
@@ -377,8 +563,15 @@ def expand_input_urls(
             if expand_watch_list:
                 pl = playlist_page_url(url)
                 entries = expand_playlist_entries(
-                    pl, cookies_path=cookies_path, logger=logger, ydl_factory=ydl_factory
+                    pl,
+                    cookies_path=cookies_path,
+                    logger=logger,
+                    ydl_factory=ydl_factory,
+                    cancel_check=cancel_check,
+                    timeout_seconds=timeout_seconds,
                 )
+                if cancel_check and cancel_check():
+                    break
                 if entries:
                     for i, watch in enumerate(entries):
                         qid = queue_id if i == 0 else None

@@ -38,6 +38,7 @@ env/
 .roadmap/backups/
 .roadmap/inbox/
 .roadmap/snapshots/
+.roadmap/write-requests/
 .roadmap/*.bak*
 
 # IDE / OS

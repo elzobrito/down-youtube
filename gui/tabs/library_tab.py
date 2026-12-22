@@ -6,6 +6,7 @@ import tkinter as tk
 from tkinter import ttk, messagebox, filedialog, scrolledtext, simpledialog
 from datetime import datetime
 
+from app.library import improving, is_improving
 from core.exporter import Exporter
 from database import (
     approve_transcription_revision,
@@ -18,6 +19,7 @@ from database import (
     reject_transcription_revision,
     search_transcriptions,
     delete_transcription,
+    get_transcription_deletion_impact,
     get_transcription_stats,
     toggle_transcription_used,
 )
@@ -541,11 +543,32 @@ class LibraryTab(ttk.Frame):
         if not selection:
             return
         transcription_id = int(selection[0])
-        if transcription_id in self._running_improvements:
+        if transcription_id in self._running_improvements or is_improving(transcription_id):
             messagebox.showwarning(
                 "Aprimoramento em andamento",
                 "Cancele o aprimoramento antes de excluir esta transcricao.",
             )
+            return
+        impact = get_transcription_deletion_impact(transcription_id)
+        if (
+            impact
+            and int(impact.get("is_effective", 1)) == 1
+            and impact.get("alternatives")
+        ):
+            alt = impact["alternatives"][0]
+            alt_id = int(alt["id"])
+            alt_kind = alt.get("source_kind") or "alternativa"
+            revs = int(impact.get("revisions") or 0)
+            chats = int(impact.get("chat_sessions") or 0)
+            msg = (
+                f"Esta transcricao e a versao ativa de uma comparacao.\n\n"
+                f"Deseja ativar a outra versao (#{alt_id}, {alt_kind}) e excluir esta?\n"
+                f"(Revisoes removidas: {revs} · Conversas removidas: {chats})"
+            )
+            if messagebox.askyesno("Excluir versao ativa", msg):
+                delete_transcription(transcription_id, activate_alternative_id=alt_id)
+                self.current_transcription = None
+                self._load_transcriptions()
             return
         if messagebox.askyesno("Confirmar", "Excluir transcricao selecionada?"):
             delete_transcription(transcription_id)
@@ -664,16 +687,18 @@ class LibraryTab(ttk.Frame):
                         "Inicie o servidor local e tente novamente."
                     )
                 improver = TranscriptImprover(client=client, model=model)
-                result = improver.improve(
-                    transcription,
-                    progress_callback=progress,
-                    cancel_check=cancel_event.is_set,
-                )
-                if cancel_event.is_set():
-                    raise TranscriptImprovementCancelled(
-                        "Aprimoramento cancelado antes da persistencia"
+                # Outra janela, inclusive a nova interface, nao exclui a transcricao enquanto isso.
+                with improving(transcription_id):
+                    result = improver.improve(
+                        transcription,
+                        progress_callback=progress,
+                        cancel_check=cancel_event.is_set,
                     )
-                revision = improver.persist_draft(transcription_id, result)
+                    if cancel_event.is_set():
+                        raise TranscriptImprovementCancelled(
+                            "Aprimoramento cancelado antes da persistencia"
+                        )
+                    revision = improver.persist_draft(transcription_id, result)
                 self.after(
                     0,
                     lambda: self._finish_improvement(

@@ -36,22 +36,13 @@ def test_resolve_source_site_prefers_extractor_key():
 def test_download_video_youtube_uses_auto_clients(monkeypatch, tmp_path):
     captured = {}
 
-    class FakeYDL:
-        def __init__(self, opts):
-            captured["opts"] = opts
+    def fake_subproc(op, url, opts, **kwargs):
+        captured["opts"] = opts
+        out = tmp_path / "vid123.mkv"
+        out.write_bytes(b"fake")
+        return {"id": "vid123", "extractor_key": "Youtube"}
 
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args):
-            return False
-
-        def extract_info(self, url, download=True):
-            out = tmp_path / "vid123.mkv"
-            out.write_bytes(b"fake")
-            return {"id": "vid123", "extractor_key": "Youtube"}
-
-    monkeypatch.setattr("core.downloader.yt_dlp.YoutubeDL", FakeYDL)
+    monkeypatch.setattr("core.downloader.run_ytdlp_subprocess", fake_subproc)
 
     path, info = Downloader().download_video(YT_URL, str(tmp_path), best_quality=True)
     assert path and path.endswith("vid123.mkv")
@@ -63,26 +54,17 @@ def test_download_video_youtube_uses_auto_clients(monkeypatch, tmp_path):
 def test_download_video_vimeo_has_no_youtube_extractor_args(monkeypatch, tmp_path):
     captured = {}
 
-    class FakeYDL:
-        def __init__(self, opts):
-            captured["opts"] = opts
+    def fake_subproc(op, url, opts, **kwargs):
+        captured["opts"] = opts
+        out = tmp_path / "vimeo1.mp4"
+        out.write_bytes(b"fake")
+        return {
+            "id": "vimeo1",
+            "extractor_key": "vimeo",
+            "title": "Demo Vimeo",
+        }
 
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args):
-            return False
-
-        def extract_info(self, url, download=True):
-            out = tmp_path / "vimeo1.mp4"
-            out.write_bytes(b"fake")
-            return {
-                "id": "vimeo1",
-                "extractor_key": "vimeo",
-                "title": "Demo Vimeo",
-            }
-
-    monkeypatch.setattr("core.downloader.yt_dlp.YoutubeDL", FakeYDL)
+    monkeypatch.setattr("core.downloader.run_ytdlp_subprocess", fake_subproc)
 
     path, info = Downloader().download_video(VIMEO_URL, str(tmp_path), best_quality=False)
     assert path and path.endswith("vimeo1.mp4")
@@ -93,22 +75,13 @@ def test_download_video_vimeo_has_no_youtube_extractor_args(monkeypatch, tmp_pat
 def test_download_audio_non_youtube_no_youtube_extractor(monkeypatch, tmp_path):
     captured = {}
 
-    class FakeYDL:
-        def __init__(self, opts):
-            captured["opts"] = opts
+    def fake_subproc(op, url, opts, **kwargs):
+        captured["opts"] = opts
+        wav = tmp_path / "sc1.wav"
+        wav.write_bytes(b"RIFF")
+        return {"id": "sc1", "extractor_key": "soundcloud"}
 
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args):
-            return False
-
-        def extract_info(self, url, download=True):
-            wav = tmp_path / "sc1.wav"
-            wav.write_bytes(b"RIFF")
-            return {"id": "sc1", "extractor_key": "soundcloud"}
-
-    monkeypatch.setattr("core.downloader.yt_dlp.YoutubeDL", FakeYDL)
+    monkeypatch.setattr("core.downloader.run_ytdlp_subprocess", fake_subproc)
 
     path, info = Downloader().download_audio(SOUNDCLOUD_URL, str(tmp_path))
     assert path
@@ -139,20 +112,10 @@ def test_expand_input_urls_passthrough_non_youtube():
 
 
 def test_download_error_message_mentions_multisite(monkeypatch, tmp_path):
-    class FakeYDL:
-        def __init__(self, opts):
-            pass
+    def fake_subproc(op, url, opts, **kwargs):
+        raise Exception("Unsupported URL: site.example")
 
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args):
-            return False
-
-        def extract_info(self, url, download=True):
-            raise Exception("Unsupported URL: site.example")
-
-    monkeypatch.setattr("core.downloader.yt_dlp.YoutubeDL", FakeYDL)
+    monkeypatch.setattr("core.downloader.run_ytdlp_subprocess", fake_subproc)
     dl = Downloader()
     path, info = dl.download_video("https://site.example/video/1", str(tmp_path))
     assert path is None and info is None
@@ -308,19 +271,22 @@ def test_init_database_normalizes_legacy_youtube_variant(tmp_path, monkeypatch):
     (VIMEO_URL, True, "The page needs to be reloaded.", 1),
 ])
 def test_reload_retry_scope(monkeypatch, url, cookies, error, attempts):
-    from unittest.mock import MagicMock
+    from core.download_process import DownloadSubprocessError
 
-    factory = MagicMock()
-    monkeypatch.setattr("core.downloader.yt_dlp.YoutubeDL", factory)
-    extract = factory.return_value.__enter__.return_value.extract_info
-    extract.side_effect = DownloadError(error)
+    calls = []
+
+    def fake_subproc(op, u, opts, **kwargs):
+        calls.append(dict(opts))
+        raise DownloadSubprocessError(error, stage="download")
+
+    monkeypatch.setattr("core.downloader.run_ytdlp_subprocess", fake_subproc)
     opts = {"format": "bv*+ba/b"}
     if cookies:
         opts["cookiefile"] = "session.txt"
-    with pytest.raises(DownloadError):
+    with pytest.raises(DownloadSubprocessError):
         Downloader()._download_info(url, opts)
-    assert extract.call_count == attempts
-    assert factory.call_args_list[0].args[0] == opts
+    assert len(calls) == attempts
+    assert calls[0] == opts
     if attempts == 2:
-        assert factory.call_args.args[0] == {"format": "bv*+ba/b"}
+        assert calls[1] == {"format": "bv*+ba/b"}
         assert opts["cookiefile"] == "session.txt"

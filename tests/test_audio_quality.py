@@ -24,22 +24,13 @@ def test_audio_format_sort():
 def test_download_audio_compat_uses_wav_postprocessor(monkeypatch, tmp_path):
     captured = {}
 
-    class FakeYDL:
-        def __init__(self, opts):
-            captured["opts"] = opts
+    def fake_subproc(op, url, opts, **kwargs):
+        captured["opts"] = opts
+        wav = tmp_path / "x.wav"
+        wav.write_bytes(b"RIFF")
+        return {"id": "x"}
 
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args):
-            return False
-
-        def extract_info(self, url, download=True):
-            wav = tmp_path / "x.wav"
-            wav.write_bytes(b"RIFF")
-            return {"id": "x"}
-
-    monkeypatch.setattr("core.downloader.yt_dlp.YoutubeDL", FakeYDL)
+    monkeypatch.setattr("core.downloader.run_ytdlp_subprocess", fake_subproc)
 
     path, info = Downloader().download_audio(
         "https://www.youtube.com/watch?v=x",
@@ -59,18 +50,9 @@ def test_download_audio_best_converts_to_wav_and_keeps_archive(monkeypatch, tmp_
     source = tmp_path / "vid.m4a"
     source.write_bytes(b"fake-m4a")
 
-    class FakeYDL:
-        def __init__(self, opts):
-            captured["opts"] = opts
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args):
-            return False
-
-        def extract_info(self, url, download=True):
-            return {"id": "vid"}
+    def fake_subproc(op, url, opts, **kwargs):
+        captured["opts"] = opts
+        return {"id": "vid"}
 
     class FakeAudio:
         def __init__(self, *args, **kwargs):
@@ -81,7 +63,7 @@ def test_download_audio_best_converts_to_wav_and_keeps_archive(monkeypatch, tmp_
             out.write_bytes(b"RIFF")
             return str(out)
 
-    monkeypatch.setattr("core.downloader.yt_dlp.YoutubeDL", FakeYDL)
+    monkeypatch.setattr("core.downloader.run_ytdlp_subprocess", fake_subproc)
     monkeypatch.setattr("core.audio.AudioProcessor", FakeAudio)
 
     dl = Downloader()
@@ -105,18 +87,8 @@ def test_download_audio_best_without_archive_removes_source(monkeypatch, tmp_pat
     source = tmp_path / "z.m4a"
     source.write_bytes(b"fake")
 
-    class FakeYDL:
-        def __init__(self, opts):
-            pass
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args):
-            return False
-
-        def extract_info(self, url, download=True):
-            return {"id": "z"}
+    def fake_subproc(op, url, opts, **kwargs):
+        return {"id": "z"}
 
     class FakeAudio:
         def __init__(self, *args, **kwargs):
@@ -127,7 +99,7 @@ def test_download_audio_best_without_archive_removes_source(monkeypatch, tmp_pat
             out.write_bytes(b"RIFF")
             return str(out)
 
-    monkeypatch.setattr("core.downloader.yt_dlp.YoutubeDL", FakeYDL)
+    monkeypatch.setattr("core.downloader.run_ytdlp_subprocess", fake_subproc)
     monkeypatch.setattr("core.audio.AudioProcessor", FakeAudio)
 
     dl = Downloader()

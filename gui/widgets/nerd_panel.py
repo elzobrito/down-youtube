@@ -212,6 +212,22 @@ class NerdPanel(ttk.Frame):
         if lines:
             self._update_text_widget(self.conversion_text, lines)
     
+    @staticmethod
+    def _format_speed(raw_speed) -> str:
+        """Formata a velocidade sem duplicar 'x realtime' nem anexar sufixo a texto pendente."""
+        text = str(raw_speed).strip()
+        if not text:
+            return "-"
+        lower = text.lower()
+        if "realtime" in lower:
+            return text
+        candidate = text[:-1].strip() if lower.endswith("x") else text
+        try:
+            float(candidate)
+            return f"{candidate}x realtime"
+        except ValueError:
+            return text
+
     def update_transcription_stats(self, **kwargs):
         """
         Atualiza estatísticas de transcrição
@@ -227,7 +243,7 @@ class NerdPanel(ttk.Frame):
         if 'backend' in kwargs:
             lines.append(f"• Backend: {kwargs['backend']}")
         if 'speed' in kwargs:
-            lines.append(f"• Processing speed: {kwargs['speed']}x realtime")
+            lines.append(f"• Processing speed: {self._format_speed(kwargs['speed'])}")
         if 'language_prob' in kwargs:
             lines.append(f"• Language probability: {kwargs['language_prob']}")
         if 'segments' in kwargs:

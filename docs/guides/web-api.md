@@ -3,7 +3,7 @@
 Shared architecture:
 
 ```text
-GUI (Tk) ─┐  (Download / Fila → create_batch_job / create_job)
+GUI (Qt) ─┐  (Nova transcrição / Fila)
 CLI      ─┼→ app/ (jobs, library) → core/ + SQLite
 API HTTP ─┘
 ```
@@ -104,6 +104,7 @@ curl -X POST http://127.0.0.1:8765/v1/jobs \
 
 ## Job statuses
 
-`queued` → `running` → `done` | `failed` | `cancelled`
+`draft` → `queued` → `running` → `done` | `failed` | `cancelled`
 
-One job runs at a time (v1).
+One job runs at a time, across every process that uses the same data. A `draft` is an
+item kept in the desktop queue that has not been started.

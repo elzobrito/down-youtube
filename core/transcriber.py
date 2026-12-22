@@ -6,6 +6,14 @@ import time
 from pathlib import Path
 
 from core.audio import AudioProcessor
+from utils.runtime_stats import (
+    GpuMonitor,
+    WhisperSampler,
+    new_process_group_kwargs,
+    register_child,
+    stop_child,
+    unregister_child,
+)
 
 
 # Defaults aligned with config.DEFAULT_SETTINGS
@@ -14,8 +22,106 @@ DEFAULT_CHUNK_SECONDS = 300.0  # 5-minute owned intervals
 DEFAULT_CHUNK_OVERLAP_SECONDS = 5.0
 
 
+class WhisperDiagnostics:
+    """Read startup lines (before VAD) and observed progress lines from stderr."""
+
+    _PROGRESS_RE = re.compile(r"whisper_print_progress_callback:\s*progress\s*=\s*(\d+)\s*%")
+
+    def __init__(self):
+        self.capable = None
+        self.progress_percent = None
+        self._model = self._selected = None
+        self._failed = self._no_gpu = self._vad = False
+        self._buffers = set()
+        self._pending = b""
+        self._gpus = self._asked = self._cuda_error = None
+
+    def read(self, stream, *, final=False):
+        while True:
+            data = stream.read(65536)
+            if not data and not final:
+                return
+            lines = re.split(rb"[\r\n]+", self._pending + data)
+            self._pending = lines.pop()
+            if not data:
+                lines.append(self._pending)
+                self._pending = b""
+            for raw in lines:
+                line = raw.decode("utf-8", "replace").strip()
+                if not line:
+                    continue
+                prog = self._PROGRESS_RE.search(line)
+                if prog:
+                    val = max(0, min(100, int(prog.group(1))))
+                    if self.progress_percent is None or val > self.progress_percent:
+                        self.progress_percent = val
+                    continue
+                if not self._vad:
+                    if line.startswith("whisper_vad") or "VAD is enabled" in line:
+                        self._vad = True
+                        continue
+                    self._parse(line)
+            # Ignore oversized non-diagnostic lines without retaining the log.
+            if len(self._pending) > 4096:
+                self._pending = b""
+            if not data or not final:
+                return
+
+    def _parse(self, line):
+        if line.startswith("ggml_cuda_init:"):
+            self.capable = True
+            count = re.search(r"found (\d+) CUDA devices", line)
+            if count:
+                self._gpus = int(count[1])
+            elif "failed to initialize CUDA:" in line:
+                self._cuda_error = line.split("failed to initialize CUDA:", 1)[1].strip()
+        asked = re.search(r"gpu_device\s*=\s*(\d+)", line)
+        if asked:
+            self._asked = int(asked[1])
+        if "failed to initialize" in line:
+            self._failed = True
+        model = re.match(r"whisper_model_load:\s+(CUDA\d+|CPU)\s+total size\s*=", line)
+        if model:
+            device = model[1]
+            if device.startswith("CUDA"):
+                self.capable = True
+                self._model = device
+            elif not self._model:
+                self._model = device
+        if line == "whisper_backend_init_gpu: no GPU found":
+            self._no_gpu = True
+        if self._model and line == f"whisper_backend_init_gpu: using {self._model} backend":
+            self._selected = self._model
+        if self._selected or self._no_gpu:
+            buffer = re.match(r"whisper_init_state:\s+compute buffer \((\w+)\)", line)
+            if buffer:
+                self._buffers.add(buffer[1])
+
+    @property
+    def backend(self):
+        if not {"conv", "encode", "cross", "decode"} <= self._buffers:
+            return None
+        if self._model == "CPU" and self._no_gpu:
+            return "CPU"
+        if self._selected and not self._failed and not self._no_gpu:
+            return self._selected
+        return None
+
+    @property
+    def problem(self):
+        """Por que a placa pedida não foi usada."""
+        if self._cuda_error:
+            return f"o CUDA não iniciou ({self._cuda_error})"
+        if not self.capable:
+            return "este whisper-cli não tem suporte a CUDA"
+        if self._gpus is not None and self._asked is not None and self._asked >= self._gpus:
+            return f"a placa {self._asked} não existe neste computador"
+        return "o whisper-cli não encontrou placa compatível"
+
+
 class Transcriber:
     _cli_help_cache = {}
+    _cli_help_timeout = 5.0
 
     def __init__(
         self,
@@ -39,6 +145,8 @@ class Transcriber:
         max_context=0,
         suppress_nst=True,
         ffmpeg_path="ffmpeg",
+        gpu_index=None,
+        require_gpu=False,
     ):
         self.cli_path = cli_path
         self.model_path = model_path
@@ -47,6 +155,9 @@ class Transcriber:
         self.beam_size = beam_size
         self.best_of = best_of
         self.use_gpu = use_gpu
+        self.gpu_index = gpu_index  # None: a primeira que o whisper-cli achar
+        self.require_gpu = bool(require_gpu)  # sem a placa, para em vez de seguir na CPU
+        self.gpu_problem = None  # por que a placa não foi usada, na execução observada
         self.logger = logger
         self.progress_callback = progress_callback
         self.cancel_check = cancel_check_callback or (lambda: False)
@@ -64,16 +175,85 @@ class Transcriber:
         self.last_segments = None
         self.last_suppressed_repeat_segments = 0
         self._gpu_notice_logged = False
+        self._no_gpu_notice_logged = False
+        self._monitor = None
+        self._backends = set()
+        self.gpu_capable = None
+        self._last_cli_help_error = None
+        self._in_chunked_mode = False
+        self._in_transcribe_run = False
+        self._run_cli_help_checked = False
+        self._run_cli_help = ""
+
+    @property
+    def backend(self):
+        if not self._backends or None in self._backends:
+            return "Indeterminado"
+        if len(self._backends) > 1:
+            return "Misto"
+        return next(iter(self._backends))
+
+    def _record_backend(self, diagnostics):
+        device = diagnostics.backend
+        self.gpu_capable = diagnostics.capable
+        if device not in self._backends:
+            self._backends.add(device)
+            self._log(f"Whisper · backend observado: {device or 'indeterminado'}")
+            # Sem placa, o whisper-cli segue na CPU e termina com sucesso, sem avisar.
+            if self.use_gpu and not self.require_gpu and device == "CPU":
+                self.gpu_problem = getattr(diagnostics, "problem", None) or "não informado"
+                self._log(f"⚠️ A GPU não foi usada; a transcrição seguiu na CPU. Motivo: {self.gpu_problem}.")
+
+    def _missing_gpu(self, diagnostics):
+        """Motivo para parar quando a placa é exigida e o whisper-cli usou outro dispositivo."""
+        seen = diagnostics.backend
+        if not (self.use_gpu and self.require_gpu) or seen is None:
+            return None
+        if seen == "CPU":
+            return f"GPU indisponível: {diagnostics.problem}"
+        if self.gpu_index is not None and seen != f"CUDA{self.gpu_index}":
+            return f"GPU indisponível: o whisper-cli usou {seen} em vez da placa {self.gpu_index}"
+        return None
 
     def _log(self, message):
         if self.logger:
             self.logger(message)
 
+    def _effective_threads(self):
+        return self.threads if self.threads and self.threads > 0 else os.cpu_count() or 1
+
     def _progress(self, data):
+        if isinstance(data, dict) and data.get("stage") == "transcription":
+            data.setdefault("gpu_requested", bool(self.use_gpu))
+            data.setdefault("gpu_capable", self.gpu_capable)
+            data.setdefault("backend", self.backend if self._backends else "Verificando")
+            data.setdefault("threads", self.threads or 0)
+            if "effective_threads" not in data:
+                data["effective_threads"] = self._effective_threads()
+            data.setdefault("observed_threads", None)
+            data.setdefault("whisper_cpu_percent", None)
         if self.progress_callback:
             self.progress_callback(data)
 
     def transcribe(self, audio_path, output_dir=None, duration=None):
+        self._backends.clear()
+        self.gpu_capable = self.gpu_problem = None
+        self._gpu_notice_logged = self._no_gpu_notice_logged = False
+        self._last_cli_help_error = None
+        self._in_transcribe_run = True
+        self._run_cli_help_checked = False
+        self._run_cli_help = ""
+        self._monitor = GpuMonitor()
+        try:
+            return self._transcribe(audio_path, output_dir, duration)
+        finally:
+            self._in_transcribe_run = False
+            self._run_cli_help_checked = False
+            self._run_cli_help = ""
+            self._monitor.close()
+            self._monitor = None
+
+    def _transcribe(self, audio_path, output_dir, duration):
         if not audio_path or not os.path.exists(audio_path):
             raise FileNotFoundError(f"Audio not found: {audio_path}")
 
@@ -136,6 +316,25 @@ class Transcriber:
             fallback_text = ""
             wall_start = time.perf_counter()
 
+            # Compute non-overlapping owned duration weights per chunk
+            weights = []
+            for i, c in enumerate(chunks):
+                o_start = float(c.get("owned_start", c.get("start", 0.0)))
+                if "owned_end" in c and c["owned_end"] is not None:
+                    o_end = float(c["owned_end"])
+                elif i + 1 < len(chunks) and "owned_start" in chunks[i + 1]:
+                    o_end = float(chunks[i + 1]["owned_start"])
+                else:
+                    o_end = float(c.get("start", 0.0)) + float(c.get("length", 0.0))
+                w = max(0.0, o_end - o_start)
+                if w <= 0.0:
+                    w = max(0.001, float(c.get("length", 1.0)))
+                weights.append(w)
+            total_weight = sum(weights) or 1.0
+
+            completed_weight = 0.0
+            progress_state = {"max_percent": 0, "confirmed": False}
+
             for chunk in chunks:
                 if self.cancel_check():
                     self.last_error = "Processamento cancelado"
@@ -145,38 +344,93 @@ class Transcriber:
                 offset = float(chunk["start"])
                 chunk_duration = float(chunk["length"])
                 owned_start = float(chunk.get("owned_start", offset))
-                self._progress(
-                    {
-                        "stage": "transcription",
-                        "percent": int((idx / n) * 100),
-                        "elapsed": self._format_elapsed(time.perf_counter() - wall_start),
-                        "message": f"Pedaço {idx + 1}/{n}",
-                    }
-                )
+                chunk_weight = weights[idx]
+
+                if idx >= 1:
+                    progress_state["confirmed"] = True
+
+                if progress_state["confirmed"]:
+                    base_pct = min(
+                        99,
+                        max(progress_state["max_percent"], int((completed_weight / total_weight) * 100)),
+                    )
+                    progress_state["max_percent"] = base_pct
+                    self._progress(
+                        {
+                            "stage": "transcription",
+                            "percent": base_pct,
+                            "indeterminate": False,
+                            "progress_observed": True,
+                            "elapsed": self._format_elapsed(time.perf_counter() - wall_start),
+                            "message": f"Pedaço {idx + 1}/{n}",
+                            "backend": self.backend if self._backends else "Verificando",
+                        }
+                    )
+                else:
+                    self._progress(
+                        {
+                            "stage": "transcription",
+                            "percent": 0,
+                            "indeterminate": True,
+                            "progress_observed": False,
+                            "elapsed": self._format_elapsed(time.perf_counter() - wall_start),
+                            "message": f"Pedaço {idx + 1}/{n}",
+                            "backend": "Verificando",
+                        }
+                    )
 
                 # Capture outer callback BEFORE wrapping. Calling self._progress from
                 # the wrapper would re-enter the wrapper (infinite recursion).
                 original_cb = self.progress_callback
 
-                def _chunk_progress(data, _idx=idx, _n=n, _start=wall_start, _orig=original_cb):
+                def _chunk_progress(
+                    data,
+                    _idx=idx,
+                    _n=n,
+                    _start=wall_start,
+                    _orig=original_cb,
+                    _done_w=completed_weight,
+                    _w=chunk_weight,
+                    _total_w=total_weight,
+                    _state=progress_state,
+                ):
                     if not isinstance(data, dict):
                         if _orig:
                             _orig(data)
                         return
-                    local = data.get("percent") or 0
-                    try:
-                        local = float(local)
-                    except (TypeError, ValueError):
-                        local = 0
-                    overall = int(((_idx + local / 100.0) / _n) * 100)
+                    if data.get("stage") != "transcription":
+                        if _orig:
+                            _orig(data)
+                        return
+
                     payload = dict(data)
-                    payload["percent"] = min(99, max(0, overall))
+                    observed = bool(data.get("progress_observed"))
+                    if observed:
+                        _state["confirmed"] = True
+                        try:
+                            local = min(100.0, max(0.0, float(data.get("percent") or 0.0)))
+                        except (TypeError, ValueError):
+                            local = 0.0
+                        overall = int(((_done_w + _w * (local / 100.0)) / _total_w) * 100)
+                        overall = min(99, max(_state["max_percent"], overall))
+                        _state["max_percent"] = overall
+                        payload["percent"] = overall
+                        payload["indeterminate"] = False
+                    elif _state["confirmed"] or _idx >= 1:
+                        _state["confirmed"] = True
+                        payload["percent"] = _state["max_percent"]
+                        payload["indeterminate"] = False
+                    else:
+                        payload["percent"] = 0
+                        payload["indeterminate"] = True
+
                     payload["elapsed"] = self._format_elapsed(time.perf_counter() - _start)
                     payload["message"] = f"Pedaço {_idx + 1}/{_n}"
                     if _orig:
                         _orig(payload)
 
                 self.progress_callback = _chunk_progress
+                self._in_chunked_mode = True
                 try:
                     txt_path = self._transcribe_single(
                         chunk["path"],
@@ -185,12 +439,31 @@ class Transcriber:
                         set_segments=False,
                     )
                 finally:
+                    self._in_chunked_mode = False
                     self.progress_callback = original_cb
 
                 if not txt_path or self.cancel_check():
                     if not self.last_error:
                         self.last_error = f"Falha na transcricao do pedaco {idx + 1}/{n}"
                     return None
+
+                completed_weight += chunk_weight
+                progress_state["confirmed"] = True
+                done_pct = min(
+                    99,
+                    max(progress_state["max_percent"], int((completed_weight / total_weight) * 100)),
+                )
+                progress_state["max_percent"] = done_pct
+                self._progress(
+                    {
+                        "stage": "transcription",
+                        "percent": done_pct,
+                        "indeterminate": False,
+                        "progress_observed": True,
+                        "elapsed": self._format_elapsed(time.perf_counter() - wall_start),
+                        "message": f"Pedaço {idx + 1}/{n}",
+                    }
+                )
 
                 text = self._read_text(txt_path)
 
@@ -259,6 +532,8 @@ class Transcriber:
                 {
                     "stage": "transcription",
                     "percent": 100,
+                    "indeterminate": False,
+                    "progress_observed": True,
                     "elapsed": self._format_elapsed(time.perf_counter() - wall_start),
                     "message": f"{n} pedaços mesclados",
                 }
@@ -299,10 +574,13 @@ class Transcriber:
             "--output-srt",
         ]
 
-        if self.threads and self.threads > 0:
-            comando.extend(["-t", str(self.threads)])
-        else:
-            comando.extend(["-t", str(os.cpu_count() or 1)])
+        effective_threads = self._effective_threads()
+        comando.extend(["-t", str(effective_threads)])
+
+        if self._cli_supports_option("--print-progress"):
+            comando.append("--print-progress")
+        elif self._cli_supports_option("-pp"):
+            comando.append("-pp")
 
         if self.beam_size and self.beam_size > 0:
             if self._cli_supports_option("--beam-size"):
@@ -336,13 +614,45 @@ class Transcriber:
                     comando.extend(["--vad-max-speech-duration-s", "30"])
                 if self._cli_supports_option("--vad-samples-overlap"):
                     comando.extend(["--vad-samples-overlap", "0.20"])
+            elif self._last_cli_help_error:
+                self._log(
+                    f"⚠️ Não foi possível verificar suporte a VAD ({self._last_cli_help_error}); "
+                    "opção ignorada."
+                )
             else:
                 self._log("⚠️ whisper-cli atual não oferece VAD; opção ignorada.")
 
-        if self.use_gpu and not self._gpu_notice_logged:
-            self._log("ℹ️ GPU ativada: use um whisper-cli compilado com CUDA.")
-            self._gpu_notice_logged = True
+        if self.use_gpu:
+            if not self._gpu_notice_logged:
+                self._log("ℹ️ GPU solicitada. Verificando o backend do Whisper.")
+                self._gpu_notice_logged = True
+            if self.gpu_index is not None:
+                option = next((o for o in ("--device", "-dev") if self._cli_supports_option(o)), None)
+                if option:
+                    comando.extend([option, str(self.gpu_index)])
+                elif self.gpu_index:
+                    self.last_error = "GPU indisponível: este whisper-cli não permite escolher a placa"
+                    self._log(f"❌ {self.last_error}")
+                    return None
+        else:
+            if self._cli_supports_option("--no-gpu"):
+                comando.append("--no-gpu")
+            elif self._cli_supports_option("-ng"):
+                comando.append("-ng")
+            elif not self._no_gpu_notice_logged:
+                if self._last_cli_help_error:
+                    self._log(
+                        f"⚠️ GPU desmarcada, mas não foi possível verificar suporte a --no-gpu "
+                        f"({self._last_cli_help_error}); não foi possível impor CPU."
+                    )
+                else:
+                    self._log(
+                        "⚠️ GPU desmarcada, mas o whisper-cli atual não oferece --no-gpu; "
+                        "não foi possível impor CPU."
+                    )
+                self._no_gpu_notice_logged = True
 
+        process = error_path = None
         try:
             self.last_error = None
             if set_segments:
@@ -359,46 +669,97 @@ class Transcriber:
                     stderr=err_file,
                     cwd=output_dir,
                     env=env,
+                    **new_process_group_kwargs(),
                 )
+            if not register_child(process):
+                self.last_error = "Processamento cancelado"
+                return None
 
             start_time = time.perf_counter()
+            sampler = WhisperSampler(process)
+            diagnostics = WhisperDiagnostics()
+            next_progress = start_time
+            last_reported_progress = None
+            if self._monitor:
+                self._monitor.attach(process)
+            with open(error_path, "rb") as diagnostic_stream:
+                while process.poll() is None:
+                    if self.cancel_check():
+                        self.last_error = "Processamento cancelado"
+                        stop_child(process)
+                        return None
 
-            while process.poll() is None:
-                if self.cancel_check():
-                    process.terminate()
-                    self.last_error = "Processamento cancelado"
-                    break
+                    diagnostics.read(diagnostic_stream)
+                    if self._missing_gpu(diagnostics):
+                        break
+                    now = time.perf_counter()
+                    observed_pct = diagnostics.progress_percent
+                    progress_changed = (
+                        observed_pct is not None and observed_pct != last_reported_progress
+                    )
+                    if now >= next_progress or progress_changed:
+                        next_progress = now + 0.5
+                        elapsed = now - start_time
+                        cpu, observed = sampler.sample()
+                        gpu = self._monitor.sample(process) if self._monitor else {}
+                        if observed_pct is not None:
+                            last_reported_progress = observed_pct
+                            reported_pct = min(99, max(0, int(observed_pct)))
+                            is_indeterminate = False
+                            is_observed = True
+                        else:
+                            reported_pct = 0
+                            is_indeterminate = True
+                            is_observed = False
+                        self._progress({
+                            "stage": "transcription",
+                            "percent": reported_pct,
+                            "indeterminate": is_indeterminate,
+                            "progress_observed": is_observed,
+                            "elapsed": self._format_elapsed(elapsed),
+                            "model": self.model_path or "",
+                            "effective_threads": effective_threads,
+                            "observed_threads": observed,
+                            "whisper_cpu_percent": cpu,
+                            "sample_at": time.monotonic(),
+                            "backend": diagnostics.backend or "Verificando",
+                            "gpu_capable": diagnostics.capable,
+                            **gpu,
+                        })
+                    try:
+                        process.wait(timeout=0.1)
+                        break
+                    except subprocess.TimeoutExpired:
+                        continue
+                if self._missing_gpu(diagnostics):
+                    stop_child(process)
+                returncode = process.wait()
+                diagnostics.read(diagnostic_stream, final=True)
 
-                elapsed = time.perf_counter() - start_time
-                percent = self._estimate_percent(elapsed, duration)
-                self._progress(
-                    {
-                        "stage": "transcription",
-                        "percent": percent,
-                        "elapsed": self._format_elapsed(elapsed),
-                        "model": self.model_path or "",
-                        "threads": self.threads or 0,
-                    }
-                )
-                time.sleep(0.5)
-
-            returncode = process.wait()
-            stderr_output = self._read_error_file(error_path)
+            self._record_backend(diagnostics)
+            missing = self._missing_gpu(diagnostics)
+            if missing and not self.cancel_check():
+                self.last_error = missing
+                self._log(f"❌ {missing}")
+                return None
 
             if returncode == 0 and not self.cancel_check():
-                self._progress(
-                    {
-                        "stage": "transcription",
-                        "percent": 100,
-                        "elapsed": self._format_elapsed(
-                            time.perf_counter() - start_time
-                        ),
-                        "model": self.model_path or "",
-                        "threads": self.threads or 0,
-                    }
-                )
                 arquivo_txt = self._find_output_txt(audio_path, output_dir)
                 if arquivo_txt:
+                    if not self._in_chunked_mode:
+                        self._progress(
+                            {
+                                "stage": "transcription",
+                                "percent": 100,
+                                "indeterminate": False,
+                                "progress_observed": True,
+                                "elapsed": self._format_elapsed(
+                                    time.perf_counter() - start_time
+                                ),
+                                "model": self.model_path or "",
+                                "effective_threads": effective_threads,
+                            }
+                        )
                     if set_segments:
                         self.last_segments = self._load_segments_for(arquivo_txt)
                     return str(arquivo_txt)
@@ -408,7 +769,7 @@ class Transcriber:
                     comando,
                     audio_path,
                     output_dir,
-                    stderr_output,
+                    self._read_error_file(error_path),
                 )
                 return None
 
@@ -418,7 +779,7 @@ class Transcriber:
                     comando,
                     audio_path,
                     output_dir,
-                    stderr_output,
+                    self._read_error_file(error_path),
                 )
             return None
 
@@ -426,6 +787,17 @@ class Transcriber:
             self.last_error = str(exc)
             self._log(f"❌ Erro na transcricao: {exc}")
             return None
+
+        finally:
+            try:
+                if process is not None:
+                    try:
+                        stop_child(process)
+                    finally:
+                        unregister_child(process)
+            finally:
+                if error_path:
+                    Path(error_path).unlink(missing_ok=True)
 
     def _find_output_txt(self, audio_path, output_dir):
         candidates = [
@@ -649,20 +1021,93 @@ class Transcriber:
 
     def _get_cli_help(self):
         if self.cli_path in self._cli_help_cache:
+            self._last_cli_help_error = None
             return self._cli_help_cache[self.cli_path]
+        if self._in_transcribe_run and self._run_cli_help_checked:
+            return self._run_cli_help
+        if self._in_transcribe_run:
+            self._run_cli_help_checked = True
+            self._run_cli_help = ""
+        if self.cancel_check():
+            self._last_cli_help_error = "cancelado ao consultar whisper-cli -h"
+            return ""
+        import threading
+
+        proc = None
+        stdout_chunks = []
+        stderr_chunks = []
         try:
-            result = subprocess.run(
+            proc = subprocess.Popen(
                 [self.cli_path, "-h"],
-                capture_output=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
                 env=self._build_subprocess_env(),
+                **new_process_group_kwargs(),
             )
-            help_text = (result.stdout or "") + (result.stderr or "")
-        except Exception:
-            help_text = ""
+            if not register_child(proc):
+                self._last_cli_help_error = "cancelado ao consultar whisper-cli -h"
+                return ""
+
+            def _drain(stream, sink):
+                try:
+                    if stream is not None:
+                        sink.append(stream.read())
+                except Exception:
+                    pass
+
+            t_out = threading.Thread(target=_drain, args=(proc.stdout, stdout_chunks), daemon=True)
+            t_err = threading.Thread(target=_drain, args=(proc.stderr, stderr_chunks), daemon=True)
+            t_out.start()
+            t_err.start()
+
+            deadline = time.monotonic() + float(self._cli_help_timeout)
+            while proc.poll() is None:
+                if self.cancel_check():
+                    stop_child(proc)
+                    self._last_cli_help_error = "cancelado ao consultar whisper-cli -h"
+                    return ""
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    stop_child(proc)
+                    self._last_cli_help_error = "tempo limite excedido (>5s) ao consultar whisper-cli -h"
+                    return ""
+                try:
+                    proc.wait(timeout=min(0.05, rem))
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+
+            t_out.join(timeout=1.0)
+            t_err.join(timeout=1.0)
+            returncode = proc.wait()
+            help_text = "".join(stdout_chunks) + "".join(stderr_chunks)
+        except Exception as exc:
+            self._last_cli_help_error = f"erro ao consultar whisper-cli -h: {exc}"
+            return ""
+        finally:
+            if proc is not None:
+                try:
+                    if proc.poll() is None:
+                        stop_child(proc)
+                finally:
+                    unregister_child(proc)
+
+        has_options = any(
+            line.strip().startswith("-") for line in help_text.splitlines() if line.strip()
+        )
+        if not help_text.strip() or (returncode != 0 and not has_options):
+            self._last_cli_help_error = (
+                f"whisper-cli -h falhou (código {returncode}) sem lista de opções"
+            )
+            return ""
+
+        self._last_cli_help_error = None
         self._cli_help_cache[self.cli_path] = help_text
+        if self._in_transcribe_run:
+            self._run_cli_help = help_text
         return help_text
 
     def _build_subprocess_env(self):
@@ -727,11 +1172,6 @@ class Transcriber:
                 return handle.read().strip()
         except Exception:
             return ""
-        finally:
-            try:
-                os.remove(path)
-            except Exception:
-                pass
 
     def _log_transcription_error(self, summary, comando, audio_path, diretorio_saida, stderr_output):
         stderr_text = stderr_output.strip() if stderr_output else "(sem detalhes no stderr)"

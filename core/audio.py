@@ -1,11 +1,17 @@
 import hashlib
 import os
+import re
+import select
 import subprocess
+import tempfile
+import time
 import wave
 from array import array
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
+
+from utils.runtime_stats import new_process_group_kwargs, register_child, stop_child, unregister_child
 
 
 ASR_PREPROCESS_PRESETS = {
@@ -39,10 +45,11 @@ class AudioPreprocessResult:
 
 
 class AudioProcessor:
-    def __init__(self, ffmpeg_path="ffmpeg", logger=None, progress_callback=None):
+    def __init__(self, ffmpeg_path="ffmpeg", logger=None, progress_callback=None, cancel_check=None):
         self.ffmpeg_path = ffmpeg_path
         self.logger = logger
         self.progress_callback = progress_callback
+        self.cancel_check = cancel_check or (lambda: False)
         self.last_error = None
 
     def _log(self, message):
@@ -161,6 +168,22 @@ class AudioProcessor:
                 "fallback_reason": last_reason,
             }
         )
+        try:
+            size_mb = round(os.path.getsize(audio_path) / (1024 * 1024), 2)
+        except OSError:
+            size_mb = 0.0
+        self._progress(
+            {
+                "stage": "conversion",
+                "percent": 100,
+                "indeterminate": False,
+                "preserved_original": True,
+                "format": "Áudio original mantido",
+                "speed": "-",
+                "size_mb": size_mb,
+                "message": "Pré-processamento falhou — áudio original mantido",
+            }
+        )
         return AudioPreprocessResult(
             path=audio_path,
             requested_preset=requested,
@@ -205,8 +228,11 @@ class AudioProcessor:
             str(tmp_path),
         ]
 
+        effective_cancel = cancel_check or self.cancel_check
+        err_tmp = None
+        process = None
         try:
-            if cancel_check and cancel_check():
+            if effective_cancel():
                 return False, "cancelled"
 
             self._progress(
@@ -216,20 +242,50 @@ class AudioProcessor:
                     "filter_graph": filter_graph,
                 }
             )
-            result = subprocess.run(
-                command,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                cwd=str(work.parent),
+            self._progress(
+                {
+                    "stage": "conversion",
+                    "percent": 0,
+                    "indeterminate": True,
+                    "format": "Pré-processamento ASR",
+                    "speed": "-",
+                    "size_mb": 0,
+                    "message": "Pré-processando áudio para ASR...",
+                }
             )
-            if cancel_check and cancel_check():
+            fd, err_tmp = tempfile.mkstemp(prefix="asrprep_err_", suffix=".log")
+            os.close(fd)
+            with open(err_tmp, "wb") as err_fh:
+                process = subprocess.Popen(
+                    command,
+                    stdout=subprocess.DEVNULL,
+                    stderr=err_fh,
+                    cwd=str(work.parent),
+                    **new_process_group_kwargs(),
+                )
+            if not register_child(process):
+                return False, "cancelled"
+            while process.poll() is None:
+                if effective_cancel():
+                    stop_child(process)
+                    return False, "cancelled"
+                try:
+                    process.wait(timeout=0.1)
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+            returncode = process.wait()
+            try:
+                stderr_text = Path(err_tmp).read_text(encoding="utf-8", errors="replace")
+            except Exception:
+                stderr_text = ""
+
+            if effective_cancel():
                 return False, "cancelled"
 
-            if result.returncode != 0:
-                self.last_error = result.stderr
-                return False, (result.stderr or "ffmpeg_nonzero").strip()[:500] or "ffmpeg_nonzero"
+            if returncode != 0:
+                self.last_error = stderr_text
+                return False, (stderr_text or "ffmpeg_nonzero").strip()[:500] or "ffmpeg_nonzero"
 
             if not tmp_path.exists():
                 return False, "output_missing"
@@ -238,16 +294,249 @@ class AudioProcessor:
                 return False, "output_invalid"
 
             os.replace(str(tmp_path), audio_path)
+            try:
+                size_mb = round(os.path.getsize(audio_path) / (1024 * 1024), 2)
+            except OSError:
+                size_mb = 0.0
+            self._progress(
+                {
+                    "stage": "conversion",
+                    "percent": 100,
+                    "indeterminate": False,
+                    "format": "Pré-processamento ASR",
+                    "speed": "-",
+                    "size_mb": size_mb,
+                    "message": "Pré-processamento concluído",
+                }
+            )
             return True, None
         except Exception as exc:
             self.last_error = str(exc)
             return False, str(exc)
         finally:
+            if process is not None:
+                try:
+                    stop_child(process)
+                finally:
+                    unregister_child(process)
+            if err_tmp:
+                try:
+                    Path(err_tmp).unlink(missing_ok=True)
+                except Exception:
+                    pass
             try:
                 if tmp_path.exists():
                     tmp_path.unlink()
             except Exception:
                 pass
+
+    @staticmethod
+    def _parse_ffmpeg_timestamp(match):
+        if not match:
+            return None
+        try:
+            hours = int(match.group(1))
+            minutes = int(match.group(2))
+            seconds = float(match.group(3))
+            return hours * 3600.0 + minutes * 60.0 + seconds
+        except (TypeError, ValueError):
+            return None
+
+    def _run_ffmpeg_conversion(
+        self,
+        command,
+        output_path,
+        *,
+        cwd=None,
+        format_info="PCM 16kHz Mono",
+        label="Convertendo áudio...",
+    ):
+        """Run FFmpeg via Popen, reading Duration:/time= from stderr for conversion progress."""
+        if self.cancel_check():
+            return False, "cancelled"
+
+        duration_re = re.compile(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)")
+        time_re = re.compile(r"time=\s*(\d+):(\d+):(\d+(?:\.\d+)?)")
+        speed_re = re.compile(r"speed=\s*([^\s]+)")
+
+        existed_before = bool(output_path and os.path.exists(output_path))
+
+        self._progress(
+            {
+                "stage": "conversion",
+                "percent": 0,
+                "indeterminate": True,
+                "format": format_info,
+                "speed": "-",
+                "size_mb": 0,
+                "message": label,
+            }
+        )
+
+        process = subprocess.Popen(
+            command,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            cwd=cwd,
+            **new_process_group_kwargs(),
+        )
+        if not register_child(process):
+            return False, "cancelled"
+
+        duration_sec = None
+        last_percent = 0
+        last_emit = 0.0
+        speed_str = "-"
+        stderr_tail = []
+        pending = b""
+        cancelled = False
+
+        try:
+            stream = process.stderr
+            if stream is not None:
+                read_fn = getattr(stream, "read1", stream.read)
+                fd = None
+                try:
+                    fd = stream.fileno()
+                except Exception:
+                    fd = None
+
+                while True:
+                    if self.cancel_check():
+                        cancelled = True
+                        stop_child(process)
+                        break
+
+                    if fd is not None:
+                        try:
+                            ready, _, _ = select.select([fd], [], [], 0.1)
+                        except (OSError, ValueError):
+                            ready = [fd]
+                        if not ready:
+                            if process.poll() is not None:
+                                # Drain any final buffered bytes
+                                chunk = read_fn(4096)
+                                if not chunk:
+                                    break
+                            else:
+                                continue
+                        else:
+                            chunk = read_fn(4096)
+                            if not chunk:
+                                break
+                    else:
+                        chunk = read_fn(4096)
+                        if not chunk:
+                            break
+
+                    parts = re.split(rb"[\r\n]+", pending + chunk)
+                    pending = parts.pop()
+                    for raw in parts:
+                        line = raw.decode("utf-8", errors="replace").strip()
+                        if not line:
+                            continue
+                        if len(stderr_tail) >= 40:
+                            stderr_tail.pop(0)
+                        stderr_tail.append(line)
+
+                        if duration_sec is None:
+                            dur_match = duration_re.search(line)
+                            parsed_dur = self._parse_ffmpeg_timestamp(dur_match)
+                            if parsed_dur and parsed_dur > 0:
+                                duration_sec = parsed_dur
+
+                        spd_match = speed_re.search(line)
+                        if spd_match:
+                            speed_str = spd_match.group(1)
+
+                        time_match = time_re.search(line)
+                        if time_match:
+                            current_sec = self._parse_ffmpeg_timestamp(time_match)
+                            now = time.monotonic()
+                            size_mb = 0.0
+                            try:
+                                if os.path.exists(output_path):
+                                    size_mb = round(os.path.getsize(output_path) / (1024 * 1024), 2)
+                            except OSError:
+                                size_mb = 0.0
+
+                            if duration_sec and duration_sec > 0 and current_sec is not None:
+                                pct = min(99, max(last_percent, int((current_sec / duration_sec) * 100)))
+                                if pct > last_percent or (now - last_emit) >= 0.25:
+                                    last_percent = pct
+                                    last_emit = now
+                                    self._progress(
+                                        {
+                                            "stage": "conversion",
+                                            "percent": pct,
+                                            "indeterminate": False,
+                                            "format": format_info,
+                                            "speed": speed_str,
+                                            "size_mb": size_mb,
+                                            "message": label,
+                                        }
+                                    )
+                            elif (now - last_emit) >= 0.5:
+                                last_emit = now
+                                self._progress(
+                                    {
+                                        "stage": "conversion",
+                                        "percent": 0,
+                                        "indeterminate": True,
+                                        "format": format_info,
+                                        "speed": speed_str,
+                                        "size_mb": size_mb,
+                                        "message": label,
+                                    }
+                                )
+
+                if pending and not cancelled:
+                    line = pending.decode("utf-8", errors="replace").strip()
+                    if line:
+                        stderr_tail.append(line)
+
+            if cancelled or self.cancel_check():
+                stop_child(process)
+                if output_path and not existed_before:
+                    try:
+                        Path(output_path).unlink(missing_ok=True)
+                    except Exception:
+                        pass
+                return False, "cancelled"
+
+            returncode = process.wait()
+        finally:
+            if process.stderr is not None:
+                try:
+                    process.stderr.close()
+                except Exception:
+                    pass
+            try:
+                if process.poll() is None:
+                    stop_child(process)
+            finally:
+                unregister_child(process)
+
+        stderr_text = "\n".join(stderr_tail)
+        if returncode == 0 and os.path.exists(output_path):
+            try:
+                size_mb = round(os.path.getsize(output_path) / (1024 * 1024), 2)
+            except OSError:
+                size_mb = 0.0
+            self._progress(
+                {
+                    "stage": "conversion",
+                    "percent": 100,
+                    "indeterminate": False,
+                    "format": format_info,
+                    "speed": speed_str,
+                    "size_mb": size_mb,
+                    "message": "Concluído",
+                }
+            )
+            return True, stderr_text
+
+        return False, stderr_text
 
     def extract_audio(self, video_path, output_dir):
         video_path = str(video_path)
@@ -270,19 +559,18 @@ class AudioProcessor:
 
         try:
             self._progress({"stage": "status", "message": "Extraindo audio..."})
-            result = subprocess.run(
+            ok, stderr_text = self._run_ffmpeg_conversion(
                 command,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
+                output_path,
                 cwd=output_dir,
+                format_info="PCM 16kHz Mono",
+                label="Extraindo áudio...",
             )
-            if result.returncode != 0:
-                self.last_error = result.stderr
-                self._log(f"❌ Erro ao extrair audio: {result.stderr}")
+            if not ok:
+                self.last_error = stderr_text
+                self._log(f"❌ Erro ao extrair audio: {stderr_text}")
                 return None
-            return output_path if os.path.exists(output_path) else None
+            return output_path
         except Exception as exc:
             self.last_error = str(exc)
             self._log(f"❌ Erro ao extrair audio: {exc}")
@@ -308,22 +596,53 @@ class AudioProcessor:
 
         try:
             self._progress({"stage": "status", "message": "Normalizando audio..."})
-            result = subprocess.run(
+            ok, stderr_text = self._run_ffmpeg_conversion(
                 command,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
+                temp_path,
                 cwd=output_dir,
+                format_info="PCM 16kHz Mono",
+                label="Normalizando áudio...",
             )
-            if result.returncode != 0:
-                self._log(f"⚠️ Falha ao normalizar audio: {result.stderr}")
+            if not ok:
+                self._log(f"⚠️ Falha ao normalizar audio: {stderr_text}")
+                try:
+                    size_mb = round(os.path.getsize(audio_path) / (1024 * 1024), 2)
+                except OSError:
+                    size_mb = 0.0
+                self._progress(
+                    {
+                        "stage": "conversion",
+                        "percent": 100,
+                        "indeterminate": False,
+                        "preserved_original": True,
+                        "format": "Áudio original mantido",
+                        "speed": "-",
+                        "size_mb": size_mb,
+                        "message": "Normalização falhou — áudio original mantido",
+                    }
+                )
                 return audio_path
             if os.path.exists(temp_path):
                 os.replace(temp_path, audio_path)
             return audio_path
         except Exception as exc:
             self._log(f"⚠️ Falha ao normalizar audio: {exc}")
+            try:
+                size_mb = round(os.path.getsize(audio_path) / (1024 * 1024), 2)
+            except OSError:
+                size_mb = 0.0
+            self._progress(
+                {
+                    "stage": "conversion",
+                    "percent": 100,
+                    "indeterminate": False,
+                    "preserved_original": True,
+                    "format": "Áudio original mantido",
+                    "speed": "-",
+                    "size_mb": size_mb,
+                    "message": "Normalização falhou — áudio original mantido",
+                }
+            )
             return audio_path
         finally:
             try:
@@ -349,19 +668,20 @@ class AudioProcessor:
         ]
         try:
             self._progress({"stage": "status", "message": status_message})
-            result = subprocess.run(
+            ok, stderr_text = self._run_ffmpeg_conversion(
                 command,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
+                output_path,
                 cwd=output_dir,
+                format_info="PCM 16kHz Mono",
+                label=status_message,
             )
-            if result.returncode != 0:
-                self._log(f"❌ Erro ao converter audio: {result.stderr}")
+            if not ok:
+                self.last_error = stderr_text
+                self._log(f"❌ Erro ao converter audio: {stderr_text}")
                 return None
-            return output_path if os.path.exists(output_path) else None
+            return output_path
         except Exception as exc:
+            self.last_error = str(exc)
             self._log(f"❌ Erro ao converter audio: {exc}")
             return None
 

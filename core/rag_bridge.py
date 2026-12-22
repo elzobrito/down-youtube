@@ -23,13 +23,20 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set
 
-from config import Config
+from config import Config, assert_write_allowed
 from database import (
+    RAG_MAX_ATTEMPTS,
+    _connect as _db_connect,
     claim_next_rag_job,
     enqueue_rag_job,
     finish_rag_job,
+    get_exhausted_rag_error_transcription_ids,
+    get_pending_rag_transcription_ids,
+    get_rag_sync_state,
     get_setting,
     get_transcription,
+    has_pending_rag_job,
+    has_queued_rag_job,
     import_legacy_rag_jsonl_once,
     init_database,
     set_setting,
@@ -47,8 +54,9 @@ def _data_dir() -> Path:
 
 
 def rag_db_path() -> Path:
-    name = get_setting("rag_db_name") or "youtube_rag.sqlite"
-    return _data_dir() / name
+    name = (get_setting("rag_db_name") or "youtube_rag.sqlite").strip() or "youtube_rag.sqlite"
+    candidate = _data_dir() / name
+    return assert_write_allowed(candidate, operation="rag_db_path")
 
 
 def corpus_dir() -> Path:
@@ -99,6 +107,7 @@ def resolve_cli() -> List[str]:
 
 
 def _atomic_write_text(path: Path, text: str) -> None:
+    assert_write_allowed(path, operation="rag_write")
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
     tmp_path = Path(tmp_name)
@@ -107,6 +116,7 @@ def _atomic_write_text(path: Path, text: str) -> None:
             handle.write(text)
             handle.flush()
             os.fsync(handle.fileno())
+        assert_write_allowed(path, operation="rag_replace")
         os.replace(str(tmp_path), str(path))
     except Exception:
         try:
@@ -118,8 +128,9 @@ def _atomic_write_text(path: Path, text: str) -> None:
 
 @contextmanager
 def writer_lock(timeout: float = 120.0):
-    lock_path().parent.mkdir(parents=True, exist_ok=True)
-    handle = open(lock_path(), "a+", encoding="utf-8")
+    lp = assert_write_allowed(lock_path(), operation="rag_lock")
+    lp.parent.mkdir(parents=True, exist_ok=True)
+    handle = open(lp, "a+", encoding="utf-8")
     start = time.time()
     while True:
         try:
@@ -205,6 +216,8 @@ def run_cli(
 
 def ensure_memory_base(*, embedding_provider: Optional[str] = None) -> Dict[str, Any]:
     """Create dirs, init RAG DB, apply embedding settings from app settings."""
+    assert_write_allowed(corpus_dir(), operation="rag_corpus_dir")
+    assert_write_allowed(_data_dir(), operation="rag_data_dir")
     corpus_dir().mkdir(parents=True, exist_ok=True)
     _data_dir().mkdir(parents=True, exist_ok=True)
     if not manifest_path().exists():
@@ -426,8 +439,7 @@ def enqueue_index(transcription_id: int) -> None:
 
 
 def enqueue_forget(transcription_id: int) -> None:
-    if not is_rag_enabled():
-        return
+    """Always record forget in rag_index_jobs even when RAG/auto-indexing is disabled."""
     _queue_append({"transcription_id": int(transcription_id), "op": "forget", "status": "queued"})
 
 
@@ -435,6 +447,8 @@ def project_transcription(transcription_id: int) -> Dict[str, Any]:
     row = get_transcription(transcription_id)
     if not row:
         return {"transcription_id": transcription_id, "status": "missing"}
+    if int(row.get("is_effective", 1)) != 1:
+        return {"transcription_id": transcription_id, "status": "inactive"}
     text = (row.get("effective_text") or row.get("full_text") or "").strip()
     if not text:
         return {"transcription_id": transcription_id, "status": "empty"}
@@ -464,9 +478,22 @@ def project_transcription(transcription_id: int) -> Dict[str, Any]:
     return {"transcription_id": transcription_id, "status": "projected", "source_path": str(path), "entry": entry}
 
 
+def _is_active_with_text(transcription_id: int) -> bool:
+    """True iff transcription exists, is active (is_effective=1), and has non-empty text."""
+    row = get_transcription(int(transcription_id))
+    if not row:
+        return False
+    if int(row.get("is_effective", 1)) != 1:
+        return False
+    text = (row.get("effective_text") or row.get("full_text") or "").strip()
+    return bool(text)
+
+
 def index_transcription(transcription_id: int, *, force: bool = False) -> Dict[str, Any]:
     ensure_memory_base()
     proj = project_transcription(transcription_id)
+    if proj.get("status") == "inactive":
+        return forget_transcription(transcription_id)
     if proj.get("status") in {"missing", "empty"}:
         return proj
     path = Path(proj["source_path"])
@@ -475,12 +502,6 @@ def index_transcription(transcription_id: int, *, force: bool = False) -> Dict[s
         args.insert(1, "--force")
     try:
         out = run_cli(args, create=True)
-        return {
-            "transcription_id": transcription_id,
-            "status": "indexed",
-            "cli": out,
-            "source_path": str(path),
-        }
     except Exception as exc:
         return {
             "transcription_id": transcription_id,
@@ -488,6 +509,20 @@ def index_transcription(transcription_id: int, *, force: bool = False) -> Dict[s
             "error": str(exc),
             "source_path": str(path),
         }
+    # Close race window: if deleted or deactivated while CLI was indexing, remove immediately.
+    if not _is_active_with_text(int(transcription_id)):
+        forget_transcription(int(transcription_id))
+        return {
+            "transcription_id": transcription_id,
+            "status": "forgotten_after_deactivation",
+            "source_path": str(path),
+        }
+    return {
+        "transcription_id": transcription_id,
+        "status": "indexed",
+        "cli": out,
+        "source_path": str(path),
+    }
 
 
 def forget_transcription(transcription_id: int) -> Dict[str, Any]:
@@ -500,6 +535,7 @@ def forget_transcription(transcription_id: int) -> Dict[str, Any]:
         meta = entries.pop(int(transcription_id), None)
         write_manifest(entries)
         if path.exists():
+            assert_write_allowed(path, operation="rag_forget_unlink")
             path.unlink()
     delete_ref = (meta or {}).get("source_path") or abs_path
     try:
@@ -512,17 +548,125 @@ def forget_transcription(transcription_id: int) -> Dict[str, Any]:
 
 
 def app_text_transcription_ids() -> Set[int]:
-    conn = sqlite3.connect(str(Config().db_path))
+    conn = _db_connect()
     try:
         rows = conn.execute(
             """
             SELECT id FROM transcriptions
-            WHERE full_text IS NOT NULL AND length(trim(full_text)) > 0
+            WHERE COALESCE(is_effective, 1) = 1
+              AND full_text IS NOT NULL AND length(trim(full_text)) > 0
             """
         ).fetchall()
         return {int(r[0]) for r in rows}
     finally:
         conn.close()
+
+
+def memory_status_for_transcription(transcription_id: int) -> Dict[str, Any]:
+    """Return memory sync status ('updating', 'failed', or 'ready') and active full text fallback."""
+    tid = int(transcription_id)
+    state = get_rag_sync_state(tid)
+    row = get_transcription(tid)
+    active_row = row
+    if row and int(row.get("is_effective", 1)) != 1 and row.get("comparison_group"):
+        conn = _db_connect()
+        try:
+            eff = conn.execute(
+                """
+                SELECT id FROM transcriptions
+                WHERE comparison_group = ? AND COALESCE(is_effective, 1) = 1
+                LIMIT 1
+                """,
+                (row["comparison_group"],),
+            ).fetchone()
+        finally:
+            conn.close()
+        if eff:
+            active_row = get_transcription(int(eff[0]))
+            eff_state = get_rag_sync_state(int(eff[0]))
+            if eff_state == "updating" or state == "updating":
+                state = "updating"
+            elif eff_state == "failed" or state == "failed":
+                state = "failed"
+    fallback_text = ""
+    active_id = None
+    if active_row:
+        active_id = int(active_row["id"])
+        fallback_text = (active_row.get("effective_text") or active_row.get("full_text") or "").strip()
+    labels = {
+        "updating": "Memória em atualização",
+        "failed": "Falha ao atualizar a memória",
+        "ready": "Atualizada",
+    }
+    return {
+        "transcription_id": tid,
+        "active_transcription_id": active_id,
+        "updating": state == "updating",
+        "failed": state == "failed",
+        "status": state,
+        "label": labels[state],
+        "fallback_full_text": fallback_text,
+    }
+
+
+def _filter_hits_against_db(hits: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Discard hits whose transcription is deleted, inactive (is_effective != 1),
+    has a pending RAG job, or has an exhausted RAG error without a posterior done job."""
+    if not hits:
+        return []
+    blocked_ids = get_pending_rag_transcription_ids() | get_exhausted_rag_error_transcription_ids()
+    candidate_ids = {
+        int(h["transcription_id"])
+        for h in hits
+        if h.get("transcription_id") is not None
+    }
+    valid_ids: Set[int] = set()
+    if candidate_ids:
+        conn = _db_connect()
+        try:
+            placeholders = ",".join("?" for _ in candidate_ids)
+            rows = conn.execute(
+                f"""
+                SELECT id FROM transcriptions
+                WHERE id IN ({placeholders})
+                  AND COALESCE(is_effective, 1) = 1
+                """,
+                tuple(candidate_ids),
+            ).fetchall()
+            valid_ids = {int(r[0]) for r in rows}
+        finally:
+            conn.close()
+
+    accepted: List[Dict[str, Any]] = []
+    for h in hits:
+        tid = h.get("transcription_id")
+        if tid is None:
+            continue
+        tid_i = int(tid)
+        if tid_i not in valid_ids:
+            continue
+        if tid_i in blocked_ids:
+            continue
+        accepted.append(h)
+    return accepted
+
+
+def _build_context_from_hits(hits: Sequence[Dict[str, Any]]) -> str:
+    """Assemble context string ONLY from accepted hits (never trusting raw CLI context)."""
+    blocks: List[str] = []
+    for idx, h in enumerate(hits, 1):
+        tid = h.get("transcription_id")
+        title = h.get("title") or (f"Transcrição #{tid}" if tid is not None else "Transcrição")
+        channel = h.get("channel") or ""
+        header = f"[{idx}] {title}"
+        if channel:
+            header += f" ({channel})"
+        if tid is not None:
+            header += f" [t-{tid}]"
+        body = (h.get("chunk_text") or h.get("text") or h.get("snippet") or "").strip()
+        if body:
+            blocks.append(f"{header}\n{body}")
+    return "\n\n---\n\n".join(blocks)
 
 
 def projected_transcription_ids() -> Set[int]:
@@ -590,7 +734,7 @@ def process_queue(
     *,
     max_jobs: int = 100,
     stale_running_seconds: int = 900,
-    max_attempts: int = 3,
+    max_attempts: int = RAG_MAX_ATTEMPTS,
     retry_base_seconds: int = 30,
 ) -> Dict[str, Any]:
     """Process RAG jobs via atomic SQLite claims.
@@ -616,7 +760,25 @@ def process_queue(
         op = job.get("op") or "index"
         try:
             if op == "forget":
-                out = forget_transcription(tid)
+                if _is_active_with_text(tid):
+                    out = {
+                        "transcription_id": tid,
+                        "status": "superseded_active",
+                    }
+                else:
+                    out = forget_transcription(tid)
+                    # Close race window: if reactivated while forget was running, restore to memory!
+                    if _is_active_with_text(tid):
+                        re_out = index_transcription(tid)
+                        if re_out.get("status") == "indexed":
+                            out = {
+                                "transcription_id": tid,
+                                "status": "reindexed_after_reactivation",
+                            }
+                        elif re_out.get("status") == "error":
+                            if not has_queued_rag_job(tid, op="index"):
+                                enqueue_rag_job(tid, op="index")
+                            out = re_out
             else:
                 out = index_transcription(tid)
             if out.get("status") in {"error"}:
@@ -712,8 +874,9 @@ def backfill_all_transcriptions(*, force: bool = False, backup_first: bool = Tru
     backup_meta = None
     if backup_first:
         backup_dir = _data_dir() / "backups"
+        assert_write_allowed(backup_dir, operation="rag_backfill_backup")
         backup_dir.mkdir(parents=True, exist_ok=True)
-        target = backup_database(backup_dir)
+        target = backup_database(backup_dir, automatic=True)
         meta_path = target.with_suffix(target.suffix + ".meta.json")
         if meta_path.exists():
             backup_meta = json.loads(meta_path.read_text(encoding="utf-8"))
@@ -783,20 +946,22 @@ def remember(
     if expand and expand != "0":
         args.extend(["--expand-neighbors", str(expand)])
     if video_scope is not None:
-        # Filter by path ILIKE; exact file name is unique per transcription.
-        args.extend(["--path", f"%t-{int(video_scope)}.md"])
+        # rag-sqlite looks for this text as is, without wildcards; with the separator, t-3 is not t-13.
+        args.extend(["--path", f"{os.sep}t-{int(video_scope)}.md"])
 
     try:
         out = run_cli(args, create=True)
     except Exception as exc:
         return {"ok": False, "error": str(exc), "hits": [], "context": ""}
 
-    hits = enrich_hits(out.get("hits") or [])
+    raw_hits = enrich_hits(out.get("hits") or [])
+    hits = _filter_hits_against_db(raw_hits)
+    context = _build_context_from_hits(hits)
     return {
         "ok": bool(out.get("ok", True)),
-        "context": out.get("context") or "",
+        "context": context,
         "hits": hits,
-        "hit_count": len(hits) if hits else int(out.get("hit_count") or 0),
+        "hit_count": len(hits),
         "raw": out,
         "max_score": max((h.get("score") or 0) for h in hits) if hits else 0,
         "meta": out.get("meta") or {},
@@ -862,10 +1027,14 @@ def schedule_background(fn, *args, **kwargs) -> None:
 
 
 def on_transcription_saved(transcription_id: int) -> None:
-    enqueue_index(transcription_id)
+    tid = int(transcription_id)
+    if not has_queued_rag_job(tid, op="index"):
+        enqueue_index(tid)
     schedule_background(process_queue)
 
 
 def on_transcription_deleted(transcription_id: int) -> None:
-    enqueue_forget(transcription_id)
+    tid = int(transcription_id)
+    if not has_queued_rag_job(tid, op="forget"):
+        enqueue_forget(tid)
     schedule_background(process_queue)

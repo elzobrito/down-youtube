@@ -15,10 +15,13 @@ from core.ollama_client import OllamaClient
 PROMPT_VERSION = "transcript-improve-v2"
 GLOSSARY_VERSION = "technical-pt-v1"
 DEFAULT_MODEL = "phi4-mini:latest"
-# Smaller chunks improve JSON adherence on phi4-mini for long ASR.
-DEFAULT_CHUNK_CHARS = 2800
-DEFAULT_MAX_SEGMENTS_PER_CHUNK = 18
+# Each segment costs about 75 output tokens. On a 4 GB GPU phi4-mini writes 4 to 14
+# tokens/s, so a chunk must be small to finish well within the timeout.
+DEFAULT_CHUNK_CHARS = 1200
+DEFAULT_MAX_SEGMENTS_PER_CHUNK = 6
 DEFAULT_NUM_CTX = 12288
+# Enough for a normal chunk, and small enough to keep the model on such a GPU.
+SMALL_NUM_CTX = 4096
 
 
 class TranscriptImprovementError(RuntimeError):
@@ -347,6 +350,14 @@ class TranscriptImprover:
             start = end
         return chunks
 
+    def _context_size(self, messages: List[Dict[str, str]], chunk: Dict[str, Any]) -> int:
+        """The small window when prompt and answer surely fit in it, else the full one."""
+        prompt = sum(len(message["content"]) for message in messages)
+        answer = sum(len(item["text"]) + 160 for item in chunk["central"])
+        # Two characters per token is pessimistic for Portuguese.
+        fits = (prompt + answer) // 2 <= SMALL_NUM_CTX
+        return min(self.num_ctx, SMALL_NUM_CTX) if fits else self.num_ctx
+
     @staticmethod
     def align_chunk_segments(
         central: Sequence[Dict[str, Any]],
@@ -429,18 +440,19 @@ class TranscriptImprover:
             if cancel_check():
                 raise TranscriptImprovementCancelled("Aprimoramento cancelado")
             try:
+                messages = self._messages_for(
+                    transcription,
+                    chunk,
+                    attempt,
+                    expected_count=len(expected_ids),
+                )
                 response = self.client.chat_json(
-                    self._messages_for(
-                        transcription,
-                        chunk,
-                        attempt,
-                        expected_count=len(expected_ids),
-                    ),
+                    messages,
                     CHUNK_RESPONSE_SCHEMA,
                     options={
                         "temperature": 0,
                         "seed": 42,
-                        "num_ctx": self.num_ctx,
+                        "num_ctx": self._context_size(messages, chunk),
                     },
                     timeout=self.timeout,
                     keep_alive="10m",

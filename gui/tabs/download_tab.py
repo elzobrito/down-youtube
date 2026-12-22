@@ -1,3 +1,4 @@
+import queue
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
 import time
@@ -17,6 +18,9 @@ class DownloadTab(ttk.Frame):
         self.app = app
         self.start_time = None
         self.current_mode = "idle"
+        self._resolving_request_id = None
+        self._resolution_ui_queue = queue.SimpleQueue()
+        self._resolution_pump_id = None
         self._create_widgets()
 
     def _create_widgets(self):
@@ -183,9 +187,16 @@ class DownloadTab(ttk.Frame):
         if not url:
             return
 
+        # Prevent duplicate jobs / duplicate resolutions on rapid repeated clicks
+        if self._resolving_request_id is not None:
+            return
+        if self.app._is_busy():
+            messagebox.showwarning("Aviso", "Ha um processamento em andamento.")
+            return
+
         from core.url_resolver import (
+            canonicalize_watch_url,
             classify_youtube_url,
-            expand_input_urls,
             is_http_url,
             is_youtube_url,
         )
@@ -194,19 +205,12 @@ class DownloadTab(ttk.Frame):
             kind = classify_youtube_url(url)
             if kind == "playlist":
                 self.log.log("📋 Expandindo playlist…", "info")
-                expanded = expand_input_urls([url], logger=lambda m: self.log.log(m, "info"))
-                n = len(expanded)
-                if n == 0:
-                    messagebox.showwarning("Playlist", "Nao foi possivel expandir a playlist.")
-                    return
-                if not messagebox.askyesno(
-                    "Playlist detectada",
-                    f"Esta URL e uma playlist com {n} video(s).\n\n"
-                    f"Deseja processar todos agora?",
-                ):
-                    return
-                self.app.start_urls(expanded)
-                self.url_entry.delete(0, tk.END)
+                self._start_async_resolution(
+                    url,
+                    expand_watch_list=False,
+                    ask_confirm_multi=True,
+                    is_youtube_playlist=True,
+                )
                 return
             if kind == "video_with_playlist_context":
                 # Default: only the video; optional expand entire list
@@ -216,46 +220,190 @@ class DownloadTab(ttk.Frame):
                     "Sim = processar so este video\n"
                     "Nao = expandir a playlist inteira",
                 )
-                # askyesno: True = Yes = only this video
-                expanded = expand_input_urls(
-                    [url],
-                    expand_watch_list=not expand_list,
-                    logger=lambda m: self.log.log(m, "info"),
+                # askyesno: True = Yes = only this video (no network needed)
+                if expand_list:
+                    self.app.start_urls([canonicalize_watch_url(url)])
+                    self.url_entry.delete(0, tk.END)
+                    return
+                self.log.log("📋 Expandindo playlist…", "info")
+                self._start_async_resolution(
+                    url,
+                    expand_watch_list=True,
+                    ask_confirm_multi=False,
+                    is_youtube_playlist=True,
                 )
-                self.app.start_urls(expanded)
-                self.url_entry.delete(0, tk.END)
                 return
 
-            expanded = expand_input_urls([url], logger=lambda m: self.log.log(m, "info"))
-            self.app.start_urls(expanded)
+            self.app.start_urls([canonicalize_watch_url(url)])
             self.url_entry.delete(0, tk.END)
             return
 
-        # Non-YouTube HTTP: generic multi-site expand (playlist/set via yt-dlp)
+        # Non-YouTube HTTP: generic multi-site expand off the UI thread
         if is_http_url(url):
             self.log.log("🔍 Inspecionando URL multi-site…", "info")
-            expanded = expand_input_urls([url], logger=lambda m: self.log.log(m, "info"))
-            n = len(expanded)
-            if n > 1:
-                if not messagebox.askyesno(
-                    "Playlist/set detectado",
-                    f"Esta URL parece uma playlist/set com {n} item(ns) "
-                    f"(suporte best-effort via yt-dlp).\n\n"
-                    f"Deseja processar todos agora?",
-                ):
-                    return
-            self.app.start_urls(expanded if expanded else [url])
-            self.url_entry.delete(0, tk.END)
+            self._start_async_resolution(
+                url,
+                expand_watch_list=False,
+                ask_confirm_multi=True,
+                is_youtube_playlist=False,
+            )
             return
 
         self.app.start_urls([url])
         self.url_entry.delete(0, tk.END)
 
+    def _start_async_resolution(
+        self,
+        url: str,
+        *,
+        expand_watch_list: bool,
+        ask_confirm_multi: bool,
+        is_youtube_playlist: bool,
+    ) -> None:
+        self.btn_process.config(state=tk.DISABLED)
+        self.btn_local.config(state=tk.DISABLED)
+        self.btn_cancel.config(state=tk.NORMAL)
+
+        def _on_log(msg: str) -> None:
+            if not self.app._closing.is_set():
+                self._resolution_ui_queue.put(("log", msg))
+
+        def _on_done(result) -> None:
+            if self.app._closing.is_set():
+                return
+            self._resolution_ui_queue.put(
+                ("done", result, url, ask_confirm_multi, is_youtube_playlist)
+            )
+
+        import uuid
+
+        req_id = uuid.uuid4().hex
+        self._resolving_request_id = req_id
+        self._ensure_resolution_pump()
+        self.app.input_resolver.submit(
+            [url],
+            request_id=req_id,
+            expand_watch_list=expand_watch_list,
+            on_log=_on_log,
+            on_done=_on_done,
+        )
+
+    def _ensure_resolution_pump(self) -> None:
+        if self._resolution_pump_id is None and not self.app._closing.is_set():
+            self._resolution_pump_id = self.after(15, self._pump_resolution_queue)
+
+    def _pump_resolution_queue(self) -> None:
+        self._resolution_pump_id = None
+        if self.app._closing.is_set():
+            return
+        while True:
+            try:
+                item = self._resolution_ui_queue.get_nowait()
+            except queue.Empty:
+                break
+            kind = item[0]
+            if kind == "log":
+                self.log.log(item[1], "info")
+            elif kind == "done":
+                _, result, orig_url, ask_multi, is_yt_pl = item
+                self._handle_resolution_done(
+                    result,
+                    original_url=orig_url,
+                    ask_confirm_multi=ask_multi,
+                    is_youtube_playlist=is_yt_pl,
+                )
+        if self._resolving_request_id is not None and not self.app._closing.is_set():
+            self._resolution_pump_id = self.after(15, self._pump_resolution_queue)
+
+    def _handle_resolution_done(
+        self,
+        result,
+        *,
+        original_url: str,
+        ask_confirm_multi: bool,
+        is_youtube_playlist: bool,
+    ) -> None:
+        # Discard stale / cancelled / closing results
+        if self.app._closing.is_set():
+            return
+        if result.request_id != self._resolving_request_id:
+            return
+        self._resolving_request_id = None
+
+        if result.status == "cancelled":
+            self._restore_idle_buttons()
+            return
+        if result.status in ("expired", "failed"):
+            self.log.log(f"⚠️ Resolução interrompida ({result.status}): {result.error or ''}", "warning")
+            self._restore_idle_buttons()
+            return
+
+        urls = result.urls
+        if is_youtube_playlist and not urls:
+            self._restore_idle_buttons()
+            messagebox.showwarning("Playlist", "Nao foi possivel expandir a playlist.")
+            return
+
+        if ask_confirm_multi:
+            if is_youtube_playlist:
+                if not messagebox.askyesno(
+                    "Playlist detectada",
+                    f"Esta URL e uma playlist com {len(urls)} video(s).\n\n"
+                    f"Deseja processar todos agora?",
+                ):
+                    self._restore_idle_buttons()
+                    return
+            elif len(urls) > 1:
+                if not messagebox.askyesno(
+                    "Playlist/set detectado",
+                    f"Esta URL parece uma playlist/set com {len(urls)} item(ns) "
+                    f"(suporte best-effort via yt-dlp).\n\n"
+                    f"Deseja processar todos agora?",
+                ):
+                    self._restore_idle_buttons()
+                    return
+
+        started = self.app.start_urls(urls if urls else [original_url])
+        if started is False:
+            self._restore_idle_buttons()
+            return
+        self.url_entry.delete(0, tk.END)
+
+    def _restore_idle_buttons(self) -> None:
+        if not self.app.active_job_id:
+            self.btn_process.config(state=tk.NORMAL)
+            self.btn_local.config(state=tk.NORMAL)
+            self.btn_cancel.config(state=tk.DISABLED)
+
+    def cancel_pending_resolution(self) -> bool:
+        req_id = self._resolving_request_id
+        if self._resolution_pump_id is not None:
+            try:
+                self.after_cancel(self._resolution_pump_id)
+            except Exception:
+                pass
+            self._resolution_pump_id = None
+        if not req_id:
+            return False
+        self._resolving_request_id = None
+        cancelled = self.app.input_resolver.cancel(req_id)
+        try:
+            self._restore_idle_buttons()
+        except Exception:
+            pass
+        return cancelled
+
     def _process_local_file(self):
         filetypes = [
-            ("Video", "*.mp4;*.mkv;*.mov;*.webm;*.avi"),
-            ("Audio", "*.wav;*.mp3;*.m4a;*.aac;*.flac;*.ogg"),
-            ("Todos", "*.*"),
+            (
+                "Video",
+                ("*.mp4", "*.MP4", "*.mkv", "*.MKV", "*.mov", "*.MOV", "*.webm", "*.WEBM", "*.avi", "*.AVI"),
+            ),
+            (
+                "Audio",
+                ("*.wav", "*.WAV", "*.mp3", "*.MP3", "*.m4a", "*.M4A", "*.aac", "*.AAC", "*.flac", "*.FLAC", "*.ogg", "*.OGG"),
+            ),
+            ("Todos", "*"),
         ]
         filepath = filedialog.askopenfilename(filetypes=filetypes)
         if not filepath:
@@ -276,80 +424,110 @@ class DownloadTab(ttk.Frame):
             self.btn_local.config(state=tk.NORMAL)
             self.btn_cancel.config(state=tk.DISABLED)
 
-    def set_pipeline_mode(self, mode):
+    def set_pipeline_mode(self, mode, visible_stages=None):
         """
         Define o modo do pipeline
-        
+
         Args:
-            mode: 'idle', 'streaming', 'traditional', 'video'
+            mode: 'idle', 'streaming', 'traditional', 'traditional_hq', 'video', 'local'
+            visible_stages: lista opcional de etapas visíveis
         """
         self.current_mode = mode
-        self.pipeline_badge.set_mode(mode)
+        badge_mode = "traditional" if mode in ("local", "traditional_hq") else mode
+        self.pipeline_badge.set_mode(badge_mode)
+        if visible_stages is not None and hasattr(self.stage_panels, "set_visible_stages"):
+            self.stage_panels.set_visible_stages(visible_stages)
         self.log.log(f"📊 Modo de pipeline: {mode.upper()}", "info")
+
+    def set_visible_stages(self, stages):
+        """Exibe apenas as etapas previstas/executadas."""
+        if hasattr(self.stage_panels, "set_visible_stages"):
+            self.stage_panels.set_visible_stages(stages)
 
     def update_progress(self, message):
         """Atualiza progresso geral (compatibilidade com código antigo)"""
         self.log.log(str(message), "info")
 
-    def update_download_progress(self, percent, speed, eta, downloaded=0, total=0):
+    def update_download_progress(
+        self,
+        percent,
+        speed,
+        eta,
+        downloaded=0,
+        total=0,
+        indeterminate=False,
+        track_percent=None,
+        failed=False,
+    ):
         """Atualiza progresso de download"""
         self.stage_panels.update_download(
             percent=percent,
             speed_current=speed,
             downloaded=downloaded,
             total=total,
-            eta=eta
+            eta=eta,
+            indeterminate=indeterminate,
+            track_percent=track_percent,
+            failed=failed,
         )
-        
+
         # Atualizar tempo decorrido
         if self.start_time:
             elapsed = time.time() - self.start_time
             self.stats_panel.update_time(elapsed)
 
-    def update_conversion_progress(self, percent, format_info="PCM 16kHz Mono", speed="1.0", size=0):
+    def update_conversion_progress(
+        self,
+        percent,
+        format_info="PCM 16kHz Mono",
+        speed="1.0",
+        size=0,
+        indeterminate=False,
+        message=None,
+        failed=False,
+    ):
         """Atualiza progresso de conversão"""
         self.stage_panels.update_conversion(
             percent=percent,
             format_info=format_info,
             speed=speed,
-            size=size
+            size=size,
+            indeterminate=indeterminate,
+            message=message,
+            failed=failed,
         )
 
-    def update_transcription_progress(self, percent, elapsed, model="", threads=0, words=0):
+    def update_transcription_progress(
+        self,
+        percent,
+        elapsed,
+        model="",
+        threads=0,
+        words=0,
+        indeterminate=False,
+        message=None,
+        failed=False,
+    ):
         """Atualiza progresso de transcrição"""
         self.stage_panels.update_transcription(
             percent=percent,
             model=model,
             threads=threads,
             elapsed=elapsed,
-            words=words
+            words=words,
+            indeterminate=indeterminate,
+            message=message,
+            failed=failed,
         )
-        
+
         # Atualizar tempo
         if self.start_time:
             actual_elapsed = time.time() - self.start_time
             self.stats_panel.update_time(actual_elapsed)
 
     def update_stats(self, **kwargs):
-        """
-        Atualiza estatísticas do sistema
-        
-        Args:
-            disk_mb, cpu_percent, threads, network_info, etc.
-        """
-        if 'disk_mb' in kwargs:
-            self.stats_panel.update_disk(kwargs['disk_mb'])
-        
-        if 'cpu_percent' in kwargs:
-            self.stats_panel.update_cpu(kwargs['cpu_percent'])
-        
-        if 'threads' in kwargs:
-            used = kwargs['threads']
-            total = kwargs.get('total_threads')
-            self.stats_panel.update_threads(used, total)
-        
-        if 'network_info' in kwargs:
-            self.stats_panel.update_network(kwargs['network_info'])
+        if "downloaded_bytes" in kwargs:
+            self.stats_panel.update_files(kwargs["downloaded_bytes"], kwargs.get("generated_bytes"))
 
     def update_nerd_download(self, **kwargs):
         """Atualiza painel NERD - seção de download"""
@@ -368,45 +546,11 @@ class DownloadTab(ttk.Frame):
         self.nerd_panel.update_filesystem_stats(**kwargs)
 
     def finish_progress(self, success=True):
-        """Finaliza o progresso — força barras em 100% para não ficarem 'travadas'."""
+        """Finaliza o progresso sem forçar 100% em etapas que não publicaram sua própria conclusão."""
+        if hasattr(self.stage_panels, "stop_all_animations"):
+            self.stage_panels.stop_all_animations()
         if success:
             self.log.log("✅ Processo concluído com sucesso!", "success")
-            # Complete all stage bars (job may have finished without a final 100% event)
-            self.stage_panels.update_download(
-                percent=100, speed_current="-", downloaded=0, total=0, eta="0s"
-            )
-            self.stage_panels.download_panel["info_label"].config(text="Concluído")
-            self.stage_panels.update_conversion(
-                percent=100, format_info="OK", speed="-", size=0
-            )
-            self.stage_panels.conversion_panel["info_label"].config(text="Concluído")
-            self.stage_panels.update_transcription(
-                percent=100, model="", threads=0, elapsed="-", words=0
-            )
-            self.stage_panels.transcription_panel["info_label"].config(text="Concluído")
-        else:
-            # Leave bars as-is on failure/cancel but clear pipeline badge below
-            pass
-
-        # Calcular pipeline gain se houver tempo de início
-        if self.start_time and self.current_mode:
-            elapsed = time.time() - self.start_time
-
-            # Estimar tempo tradicional baseado no modo usado
-            if self.current_mode == "streaming":
-                # Streaming: download e conversão paralelos
-                # Ganho típico: 25-35% mais rápido
-                # Estimativa conservadora: tradicional seria 30% mais lento
-                estimated_traditional = elapsed * 1.30
-                self.stats_panel.calculate_pipeline_gain(elapsed, estimated_traditional)
-                self.log.log(
-                    f"⚡ Pipeline streaming economizou ~{int((estimated_traditional - elapsed))}s",
-                    "success",
-                )
-            elif self.current_mode == "traditional":
-                # Modo tradicional - sem ganho
-                self.stats_panel.update_gain(0)
-
         self.pipeline_badge.set_mode("idle")
 
     def reset_progress(self):
