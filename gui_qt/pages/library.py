@@ -8,6 +8,7 @@ from app import library
 from gui_qt.theme import DARK
 from gui_qt.models.library import LibraryModel, PAGE_SIZE, number
 from gui_qt.pages.chat import Chat
+from gui_qt.pages.compare import Compare
 from gui_qt.pages.reader import Reader
 from gui_qt.pages.revisions import Revisions
 from gui_qt.widgets.controls import Choice, SearchField, plain_label, push_button
@@ -74,6 +75,8 @@ class LibraryPage(QWidget):
         self.deck.addWidget(self.revisions)
         self.chat = Chat(self)
         self.deck.addWidget(self.chat)
+        self.compare = Compare(self)
+        self.deck.addWidget(self.compare)
         self.notice = plain_label()
         self.notice.setObjectName("noticeLibrary")
         self.notice.hide()
@@ -170,11 +173,13 @@ class LibraryPage(QWidget):
             QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{ background: transparent; }}
             QPushButton:hover, QPushButton:checked {{ background: {tint}; color: {accent}; }}
             QPushButton:checked {{ font-weight: bold; }}
+            Sources QPushButton:checked {{ font-weight: normal; border-color: {accent}; }}
             QPushButton:disabled {{ color: {muted}; background: transparent; }}
             QPushButton#remove {{ color: {danger}; }}
             LibraryView {{ background: transparent; border: 2px solid transparent; }}
             QPushButton:focus, QLineEdit:focus, QComboBox:focus, QPlainTextEdit:focus {{ border: 2px solid {accent}; }}
             #previewTitle {{ font-size: 20px; font-weight: bold; }}
+            #readerTitle {{ font-size: 23px; font-weight: 800; }}
             #totals {{ font-size: 14px; color: {muted}; }}
             #noticeLibrary {{ color: {accent}; font-weight: bold; padding: 4px; }}
             #reading {{ font-size: 16px; padding: 0px; }}
@@ -184,6 +189,7 @@ class LibraryPage(QWidget):
         self.reader.restyle(dark)
         self.revisions.restyle(dark)
         self.chat.restyle(dark)
+        self.compare.restyle(dark)
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -368,9 +374,15 @@ class LibraryPage(QWidget):
         self.chat.question.setFocus()
         self.chat.open(tid)
 
+    def show_compare(self, tid, other=None):
+        self.deck.setCurrentWidget(self.compare)
+        self.compare.back.setFocus()
+        self.compare.open(tid, other)
+
     def show_reader(self, changed):
-        """Volta das revisões ou do chat. `changed`: o texto em uso pode ser outro."""
-        button = self.reader.talk if self.deck.currentWidget() is self.chat else self.reader.review
+        """Volta das revisões, do chat ou da comparação. `changed`: o texto em uso pode ser outro."""
+        button = {self.chat: self.reader.talk, self.compare: self.reader.side}.get(
+            self.deck.currentWidget(), self.reader.review)
         self.deck.setCurrentWidget(self.reader)
         button.setFocus()
         if changed:

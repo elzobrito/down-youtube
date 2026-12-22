@@ -158,7 +158,7 @@ Implemented user-facing capabilities:
 | Transcription | `whisper.cpp` execution, language selection, thread/beam/best-of settings, optional GPU/VAD/context hardening, duplicate detection by audio hash; **long audio (>10 min) → 5 min overlap/silence-aware chunks**, timestamp de-duplication, cancel/progress across chunks |
 | Text source | Whisper, published captions first, captions only, or both for comparison; author or automatic captions, with the language of your choice |
 | Queue | Add links, import `.txt` lists, reorder (buttons, keys, drag), pause the queue or an item, pause a running download, process selected/failed items, retry count and reason |
-| Library | Cards or compact list with thumbnails, all items paged, search in text, title, channel and file name, language filter, Original/Aprimorada/Estudo, compare versions, mark as used |
+| Library | Cards or compact list with thumbnails, all items paged, search in text, title, channel and file name, language filter, text origin on every item (Whisper, author captions or automatic captions), Original/Aprimorada/Estudo, caption and Whisper side by side with the differences marked, mark as used |
 | Convert media | Single files or batches, name preview, MP4, MKV, WebM, MP3, M4A, WAV and FLAC, MOV without re-encoding, resolution, frame rate, codec, bitrate, volume, tracks and subtitles, NVENC/VAAPI/QSV when they really work |
 | Media access | Open saved audio or video files through the operating system |
 | Export | TXT, SRT, VTT, DOCX, PDF, and Markdown export for the version displayed |
@@ -398,7 +398,7 @@ The desktop interface is in Portuguese. The sidebar has six screens:
 | Nova transcrição | Paste links or drop files, preview a link, choose playlist videos, set language, text source, device and quality per item, follow progress and log |
 | Converter mídia | Convert one file or a batch, with simple and advanced options |
 | Fila | Add, import, reorder, pause, retry and remove items |
-| Biblioteca | Search, filter and open transcriptions; reader with find, export, AI improvement, revisions, version comparison and chat |
+| Biblioteca | Search, filter and open transcriptions; reader with find, export, AI improvement, revisions and chat; YouTube captions (author or automatic) fetched without transcribing again and compared with the transcription |
 | Histórico | Every past attempt; reprocess or repeat |
 | Configurações | Paths, performance, captions, components and models, notifications, Ollama, memory, theme and backup |
 
@@ -665,7 +665,7 @@ Set `YT_TRANSCRIBER_DATA_DIR` to use another, isolated folder, for example in te
   stays available with `--antiga`.
 - Paused and reorderable queue, download pause, options frozen per item, several links
   or files at once, playlist selection, and link preview.
-- Published captions as a text source, with comparison between caption and Whisper.
+- Published captions as a text source, with a side-by-side comparison between caption and Whisper; the Library shows where each text came from.
 - Media conversion, library thumbnails, full pagination, reader with find and export.
 - Component state, GPU choice, Whisper model manager and explicit `yt-dlp` updates.
 - One job at a time across processes; cancel reaches jobs of other processes.

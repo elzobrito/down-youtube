@@ -103,6 +103,7 @@ class CaptionFetchOutcome:
     video_info: Dict[str, Any] = field(default_factory=dict)
     reason: str = ""
     cancelled: bool = False
+    absent: bool = False  # the site answered: no caption of the allowed kinds, in any language
 
 
 def normalize_language_code(raw: Optional[str]) -> str:
@@ -146,7 +147,11 @@ def language_matches(requested: Optional[str], actual: Optional[str]) -> bool:
 
 
 def select_best_language_key(available_keys: Sequence[str], requested: Optional[str]) -> List[str]:
-    """Return matching keys from `available_keys` ordered from best match to fallback."""
+    """Return matching keys from `available_keys` ordered from best match to fallback.
+
+    An automatic track named "pt-orig" is what the site heard. When the video was dubbed by AI, plain "pt"
+    may be the English dubbing translated back, so the original always comes first.
+    """
     req = normalize_language_code(requested)
     req_base = language_base(req)
     scored: List[Tuple[int, str]] = []
@@ -156,16 +161,16 @@ def select_best_language_key(available_keys: Sequence[str], requested: Optional[
             continue
         if not req or req == "auto":
             # Prefer original/pt/en deterministically
-            prio = 0 if norm in ("pt-br", "pt") else (1 if norm.startswith("en") else 2)
-            scored.append((prio, key))
+            prio = 0 if norm in ("pt-br", "pt", "pt-orig") else (1 if norm.startswith("en") else 2)
+            scored.append((2 * prio + (not norm.endswith("-orig")), key))
             continue
         if not language_matches(req, norm):
             continue
-        if norm == req:
+        if norm == f"{req_base}-orig":
             prio = 0
-        elif norm == req_base:
+        elif norm == req:
             prio = 1
-        elif norm == f"{req_base}-orig":
+        elif norm == req_base:
             prio = 2
         else:
             prio = 3
@@ -454,6 +459,7 @@ def fetch_and_validate_caption(
         return CaptionFetchOutcome(
             video_info=video_info,
             reason=str(payload.get("reason") or "Nenhuma legenda disponível no idioma solicitado."),
+            absent=bool(video_info) and payload.get("tracks") is False,
         )
 
     errors: List[str] = []
@@ -481,7 +487,7 @@ def fetch_and_validate_caption(
             return CaptionFetchOutcome(
                 caption=CaptionResult(
                     source_kind=source_kind,
-                    source_language=normalize_language_code(actual_lang) or actual_lang,
+                    source_language=normalize_language_code(actual_lang).removesuffix("-orig") or actual_lang,
                     text=full_text,
                     segments=valid_segs,
                     video_info=video_info,

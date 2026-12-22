@@ -147,13 +147,13 @@ def test_item_fields_and_missing_values(library_page):
     def setup():
         execute(*insert(1, title="Aula", channel="Canal", text="um dois", date="2026-12-18 10:00:00", used=1),
                 *insert(2, language=None, channel=None, date="2026-12-19 12:00:00"),
-                ("UPDATE transcriptions SET duration_seconds=NULL, word_count=NULL WHERE id=2", ()))
+                ("UPDATE transcriptions SET duration_seconds=NULL, word_count=NULL, source_kind='caption_auto' WHERE id=2", ()))
 
     win, page = library_page(setup=setup)
     assert describe(page.model.item(1)) == (
-        "Aula", "Canal", "2 palavras", "18/12/2026", "01:01", "PT", "Usada")
+        "Aula", "Canal", "2 palavras", "18/12/2026", "01:01", "PT", "Usada", "Whisper")
     assert describe(page.model.item(2)) == (
-        "Sem título", "Sem canal", "0 palavras", "19/12/2026", "—", "—", "Não usada")
+        "Sem título", "Sem canal", "0 palavras", "19/12/2026", "—", "—", "Não usada", "Legenda automática")
     for cards in (True, False):
         page.set_mode(cards)
         assert not page.grab().isNull()
@@ -511,14 +511,14 @@ def test_preview_versions_words_and_copy(library_page, qt_app):
     open_item(page, 1)
     model = page.reader.mode.model()
     assert page.reader.title.text() == "Aula 00001" and page.reader.channel.text() == "Canal"
-    assert page.reader.link.text() == "https://example.org/1" and "Sem revisão ativa" in page.reader.revision.text()
+    assert page.reader.url == "https://example.org/1" and "Sem revisão ativa" in page.reader.revision.text()
     assert [model.item(i).isEnabled() for i in range(3)] == [True, False, False]
     page.reader.copy.click()
     assert qt_app.clipboard().text() == "texto"
     page.reader.back.click()
     open_item(page, 2)
     assert [model.item(i).isEnabled() for i in range(3)] == [True, True, True]
-    assert page.reader.mode.currentText() == "Aprimorada" and page.reader.revision.text().startswith("3 palavras")
+    assert page.reader.mode.currentText() == "Aprimorada" and "   ·   3 palavras   ·   " in page.reader.revision.text()
     assert "Revisão ativa nº 1 · modelo-x" in page.reader.revision.text()
     for mode, text in (("Original", "texto"), ("Estudo", "# Estudo <b>x</b>"),
                        ("Aprimorada", "texto aprimorado agora")):

@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 from PySide6.QtCore import QAbstractListModel, QModelIndex, Qt
 
 PAGE_SIZE = 50
+SOURCES = {"whisper": "Whisper", "caption_author": "Legenda do autor", "caption_auto": "Legenda automática"}
 
 
 def number(n):
@@ -30,13 +31,18 @@ def local_date(value):
     return moment.astimezone().strftime("%d/%m/%Y")
 
 
+def source_name(kind):
+    """De onde veio o texto, por extenso."""
+    return SOURCES.get(kind or "whisper", kind)
+
+
 def describe(item):
     date = local_date(item.get("created_at"))
     return (
         item.get("title") or "Sem título", item.get("channel") or "Sem canal",
         f"{number(item.get('word_count'))} palavras", date or "—",
         duration(item.get("duration")), (item.get("language_code") or "—").upper(),
-        "Usada" if item.get("is_used") else "Não usada",
+        "Usada" if item.get("is_used") else "Não usada", source_name(item.get("source_kind")),
     )
 
 

@@ -119,14 +119,13 @@ def test_every_control_is_visible_at_the_smallest_size(library_page, tmp_path):
     win, page = library_page(setup=setup)
     open_item(page, group["active_id"])
     reader = page.reader
-    reader.version.setCurrentIndex(1)
-    reader.version.activated.emit(1)
+    reader.sources.buttons[group["alternative_id"]].click()
     until(lambda: reader.detail and not reader.detail["is_effective"])
     win.resize(1000, 650)
     reader.find.setText("a")
     QTest.qWait(50)
     shown = [w for kind in (QPushButton, QLineEdit) for w in reader.findChildren(kind) if w.isVisible()]
-    shown += [reader.count, reader.mode, reader.version]
+    shown += [reader.count, reader.mode, reader.header.picture]
     for widget in shown:
         area = widget.geometry().translated(widget.parentWidget().mapTo(reader, widget.parentWidget().rect().topLeft()))
         assert reader.rect().contains(area), widget
@@ -463,10 +462,12 @@ def compared(library_page):
 
 
 def show(reader, tid):
-    at = reader.version.findData(tid)
-    reader.version.setCurrentIndex(at)
-    reader.version.activated.emit(at)
+    reader.sources.buttons[tid].click()
     until(lambda: reader.detail and reader.detail["id"] == tid)
+
+
+def offered(reader):
+    return {key: button.text() for key, button in reader.sources.buttons.items()}
 
 
 def effective():
@@ -476,12 +477,15 @@ def effective():
 def test_only_comparisons_show_versions(compared):
     page, active, other = compared()
     reader = page.reader
-    assert reader.comparison.isVisible() and not reader.activate.isVisible()
-    assert [reader.version.itemText(i) for i in range(2)] == [
-        f"Whisper · nº {active} · ativa", f"Legenda publicada · nº {other}"]
+    assert reader.side.isVisible() and not reader.activate.isVisible()
+    assert offered(reader) == {active: "Whisper · em uso", other: "Legenda do autor",
+                               "caption_auto": "Buscar legenda automática"}
+    assert reader.revision.text().startswith("Origem: Whisper")
+    show(reader, other)
+    assert reader.revision.text().startswith("Origem: Legenda do autor   ·   2 palavras")
     reader.back.click()
     open_item(page, 1)
-    assert not reader.comparison.isVisible()
+    assert not reader.side.isVisible() and reader.revision.text().startswith("Origem: Whisper")
 
 
 def test_comparing_changes_nothing_and_activating_switches_everywhere(compared):
@@ -535,7 +539,7 @@ def test_deleting_the_inactive_version_keeps_the_active(compared):
     press(page, "Excluir")
     until(lambda: page.reader.detail and page.reader.detail["id"] == active)
     assert effective() == [(active,)] and rows("SELECT COUNT(*) FROM transcriptions WHERE id=?", other) == [(0,)]
-    assert not page.reader.comparison.isVisible() and active in ids(page)
+    assert not page.reader.side.isVisible() and active in ids(page)
 
 
 def test_old_interface_deletes_the_active_version_and_the_reader_follows(compared, tmp_path):
@@ -568,6 +572,117 @@ root.destroy()
     assert "mudou" in page.notice.text() and page.deck.currentWidget() is page.browser
     assert other in ids(page) and active not in ids(page) and effective() == [(other,)]
     open_item(page, other)
-    assert page.reader.text.toPlainText() == "legenda pronta" and not page.reader.comparison.isVisible()
+    assert page.reader.text.toPlainText() == "legenda pronta" and not page.reader.side.isVisible()
     last = dict(rows("SELECT transcription_id, op FROM rag_index_jobs ORDER BY id"))
     assert (last[active], last[other]) == ("forget", "index")
+
+
+# Legendas do site e capa
+
+
+@pytest.fixture
+def remote(library_page, monkeypatch):
+    """Leitor aberto em um vídeo da internet; `answers` diz o que o site responde a cada pedido."""
+    from threading import Event
+
+    from app import captions
+    answers, gate = {}, Event()
+    gate.set()
+
+    def fetcher(url, *, allow_author, cancel_check, **_):
+        while not gate.wait(0.01):
+            if cancel_check():
+                return captions.CaptionFetchOutcome(cancelled=True)
+        kind = "caption_author" if allow_author else "caption_auto"
+        info = {"id": "v", "language": "pt"}
+        text = answers.get(kind)
+        if not isinstance(text, str):
+            return captions.CaptionFetchOutcome(video_info=info, reason="O site recusou.", absent=text is None)
+        segments = [{"start": 0, "end": 2, "text": text}]
+        return captions.CaptionFetchOutcome(captions.CaptionResult(kind, "pt", text, segments, info), info)
+
+    real = captions.add_caption_version
+    monkeypatch.setattr(captions, "add_caption_version", lambda *a, **k: real(*a, fetcher=fetcher, **k))
+    win, page = library_page(setup=lambda: execute(*insert(1, title="Aula", text="fala ouvida")))
+    open_item(page, 1)
+    return page, page.reader, answers, gate
+
+
+def fetch(reader, kind):
+    reader.sources.buttons[kind].click()
+    until(lambda: not reader.fetching and reader.detail)
+
+
+def test_a_caption_is_fetched_shown_and_kept_apart(remote):
+    page, reader, answers, _ = remote
+    answers.update(caption_auto="legenda do site", caption_author="legenda da autora")
+    assert offered(reader) == {1: "Whisper", "caption_author": "Buscar legenda do autor",
+                               "caption_auto": "Buscar legenda automática"}
+    reader.sources.buttons["caption_auto"].setFocus()
+    fetch(reader, "caption_auto")
+    auto = reader.detail["id"]
+    assert reader.text.toPlainText() == "legenda do site" and "guardada" in page.notice.text()
+    assert effective() == [(1,)] and ids(page) == [1] and reader.sources.buttons[auto].hasFocus()
+    show(reader, 1)
+    assert reader.text.toPlainText() == "fala ouvida"
+    fetch(reader, "caption_author")
+    assert [button.isChecked() for button in reader.sources.buttons.values()] == [False, True, False]
+    show(reader, 1)
+    choose(reader, reader.side, f"Com Legenda automática nº {auto}")
+    until(lambda: page.compare.data)
+    assert [version["id"] for version in page.compare.data["versions"]] == [1, auto]
+
+
+def test_a_missing_caption_is_not_offered_again_but_a_failure_is(remote):
+    page, reader, answers, _ = remote
+    answers["caption_auto"] = False  # recusada
+    fetch(reader, "caption_auto")
+    assert "O site recusou." in page.notice.text() and reader.sources.buttons["caption_auto"].isEnabled()
+    fetch(reader, "caption_author")
+    assert page.notice.text() == "Este vídeo não tem legenda do autor."
+    assert offered(reader)["caption_author"] == "Sem legenda do autor"
+    assert not reader.sources.buttons["caption_author"].isEnabled()
+    assert rows("SELECT COUNT(*) FROM transcriptions") == [(1,)] and reader.detail["id"] == 1
+
+
+def test_fetching_can_be_cancelled_and_locks_changes_meanwhile(remote):
+    page, reader, answers, gate = remote
+    answers["caption_auto"] = "legenda do site"
+    gate.clear()
+    for leave in (reader.sources.buttons["caption_auto"].click, reader.back.click):
+        reader.sources.buttons["caption_auto"].click()
+        assert offered(reader)["caption_auto"] == "Cancelar busca"
+        assert not reader.delete.isEnabled() and not reader.more.isEnabled() and reader.copy.isEnabled()
+        leave()
+        assert not reader.fetching
+        until(lambda: not page.bridge._pending)
+        if reader.detail:
+            assert reader.delete.isEnabled() and offered(reader)["caption_auto"] == "Buscar legenda automática"
+    assert rows("SELECT COUNT(*) FROM transcriptions") == [(1,)]
+
+
+def test_a_local_file_offers_no_captions(library_page):
+    win, page = library_page(setup=lambda: execute(
+        *insert(1, title="Aula", text="t"), ("UPDATE videos SET url=? WHERE id=?", ("/tmp/aula.mp4", 1))))
+    open_item(page, 1)
+    assert not page.reader.sources.buttons
+
+
+def test_the_cover_is_shown_and_follows_the_item(library_page, monkeypatch):
+    from PySide6.QtGui import QColor, QPixmap
+    from gui_qt.models.covers import Covers
+    win, page = library_page(2)
+    red = QPixmap(480, 270)
+    red.fill(QColor("red"))
+    monkeypatch.setattr(Covers, "image", lambda self, item, size=None: red if item["video_id"] == 1 else None)
+    header = page.reader.header
+
+    def color():
+        shot = header.picture.grab().toImage()
+        return shot.pixelColor(shot.width() // 4, shot.height() // 10).name()
+
+    open_item(page, 1)
+    assert color() == "#ff0000"
+    page.reader.back.click()
+    open_item(page, 2)
+    assert color() != "#ff0000" and header.image is None

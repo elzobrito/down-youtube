@@ -19,6 +19,7 @@ from core.captions import (
     CaptionResult,
     CaptionValidationError,
     fetch_and_validate_caption,
+    language_base,
     language_matches,
     normalize_language_code,
     parse_caption_content,
@@ -152,6 +153,90 @@ def resolve_caption_for_url(
     )
 
 
+def paragraphs(segments: List[Dict[str, Any]], *, words: int = 70, pause: float = 2.0) -> str:
+    """The same words in readable blocks: a caption is stored as one long line."""
+    blocks: List[List[str]] = [[]]
+    size, end = 0, None
+    for segment in segments:
+        text = str(segment.get("text") or "").strip()
+        if not text:
+            continue
+        waited = end is not None and segment["start"] - end >= pause
+        ended = size >= words and blocks[-1][-1][-1] in ".?!…"
+        if blocks[-1] and (waited or ended or size >= 2 * words):
+            blocks.append([])
+            size = 0
+        blocks[-1].append(text)
+        size += len(text.split())
+        end = segment["end"]
+    return "\n\n".join(" ".join(block) for block in blocks if block)
+
+
+class CaptionUnavailableError(RuntimeError):
+    """`absent`: the site answered that the video has no caption of this kind."""
+
+    def __init__(self, reason: str, absent: bool = False):
+        super().__init__(reason)
+        self.absent = absent
+
+
+def add_caption_version(
+    transcription_id: int,
+    source_kind: str,
+    *,
+    cancel_check: Optional[Callable[[], bool]] = None,
+    fetcher: Callable[..., CaptionFetchOutcome] = fetch_and_validate_caption,
+) -> Optional[Dict[str, Any]]:
+    """Fetch one kind of caption for a stored transcription and keep it as another version of it.
+
+    Nothing is transcribed, no media is downloaded and the version in use stays the same. The language
+    of the text is tried first, then the one spoken in the video. None when cancelled.
+    """
+    from app.job_options import cookie_reference
+    from app.library import get_transcription_detail
+    from database import add_alternative_transcription
+
+    if source_kind not in ("caption_author", "caption_auto"):
+        raise ValueError(f"Origem inválida: {source_kind!r}")
+    detail = get_transcription_detail(transcription_id)
+    if not detail:
+        raise ValueError("A transcrição não está mais disponível.")
+    url = str(detail.get("video_url") or "")
+    if not url.startswith(("http://", "https://")):
+        raise CaptionUnavailableError("Só vídeos da internet têm legenda publicada.", True)
+
+    def fetch(language):
+        return fetcher(
+            url,
+            requested_language=language,
+            allow_author=source_kind == "caption_author",
+            allow_auto=source_kind == "caption_auto",
+            cookies_path=cookie_reference({}),
+            cancel_check=cancel_check,
+        )
+
+    language = detail.get("language_code") or "auto"
+    outcome = fetch(language)
+    spoken = normalize_language_code(outcome.video_info.get("language"))
+    if outcome.caption is None and not outcome.cancelled and not outcome.absent and outcome.video_info:
+        other = spoken if spoken and not language_matches(language, spoken) else "auto"
+        # An automatic caption in any other language would only be a machine translation.
+        if other != language and (other != "auto" or source_kind == "caption_author"):
+            again = fetch(other)
+            outcome = again if again.caption or again.cancelled else outcome
+    if outcome.cancelled or (cancel_check and cancel_check()):
+        return None
+    caption = outcome.caption
+    if caption is None:
+        raise CaptionUnavailableError(outcome.reason, outcome.absent)
+    translated = source_kind == "caption_auto" and spoken and not language_matches(spoken, caption.source_language)
+    version, group, created = add_alternative_transcription(
+        transcription_id, caption.text, caption.segments, source_kind=source_kind,
+        language=caption.source_language, source_language=spoken if translated else None,
+    )
+    return {"id": version, "comparison_group": group, "created": created}
+
+
 def format_segments_as_srt(segments: List[Dict[str, Any]]) -> str:
     """Format caption/transcription segments as SRT for export verification."""
     lines: List[str] = []
@@ -197,12 +282,16 @@ __all__ = [
     "CaptionFetchOutcome",
     "CaptionResolution",
     "CaptionResult",
+    "CaptionUnavailableError",
     "CaptionValidationError",
+    "add_caption_version",
     "fetch_and_validate_caption",
     "format_segments_as_srt",
     "format_segments_as_vtt",
+    "language_base",
     "language_matches",
     "normalize_language_code",
+    "paragraphs",
     "parse_caption_content",
     "resolve_caption_for_url",
     "validate_caption_segments",

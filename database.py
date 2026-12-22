@@ -2186,6 +2186,65 @@ def save_transcription(
     return transcription_id
 
 
+def add_alternative_transcription(base_id, text, segments, *, source_kind, language, source_language=None):
+    """Store another version of an existing transcription, without changing which one is in use.
+
+    A single transcription becomes a comparison group in the same transaction. Returns
+    (id, comparison_group, created); a version of that kind already in the group is kept as it is.
+    """
+    if source_kind not in VALID_SOURCE_KINDS:
+        raise ValueError(f"Invalid source_kind {source_kind!r}; expected one of {VALID_SOURCE_KINDS}")
+    base_id = int(base_id)
+    conn = _connect()
+    try:
+        conn.isolation_level = None
+        cursor = conn.cursor()
+        cursor.execute("BEGIN IMMEDIATE")
+        try:
+            base = cursor.execute(
+                "SELECT video_id, comparison_group, COALESCE(is_effective, 1) FROM transcriptions WHERE id = ?",
+                (base_id,),
+            ).fetchone()
+            if base is None or (base[1] is None and not base[2]):
+                raise ValueError("A transcrição não está mais disponível.")
+            video_id, group, _ = base
+            if group is None:
+                group = f"cmp-{uuid.uuid4().hex[:12]}"
+                cursor.execute("UPDATE transcriptions SET comparison_group = ? WHERE id = ?", (group, base_id))
+            known = cursor.execute(
+                "SELECT id FROM transcriptions WHERE comparison_group = ? "
+                "AND COALESCE(source_kind, 'whisper') = ? ORDER BY id DESC LIMIT 1",
+                (group, source_kind),
+            ).fetchone()
+            if known:
+                cursor.execute("ROLLBACK")
+                return int(known[0]), group, False
+            cursor.execute(
+                """
+                INSERT INTO transcriptions
+                (video_id, language, full_text, segments_json, word_count, duration_seconds,
+                 model_used, source_kind, source_language, comparison_group, is_effective)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+                """,
+                (
+                    video_id, language, text,
+                    json.dumps(segments, ensure_ascii=False) if segments else None,
+                    len((text or "").split()),
+                    max((seg.get("end", 0) for seg in segments or ()), default=0),
+                    source_kind, source_kind, source_language or language, group,
+                ),
+            )
+            new_id = int(cursor.lastrowid)
+            cursor.execute("COMMIT")
+            return new_id, group, True
+        except Exception:
+            if conn.in_transaction:
+                cursor.execute("ROLLBACK")
+            raise
+    finally:
+        conn.close()
+
+
 def _revision_text_sha256(text):
     return hashlib.sha256((text or "").encode("utf-8")).hexdigest()
 

@@ -468,6 +468,7 @@ def _child_main() -> int:
                 auto_map = info.get("automatic_captions") if isinstance(info.get("automatic_captions"), dict) else {}
 
                 candidates = []
+                refused = 0
                 sources = []
                 if allow_author:
                     sources.append(("caption_author", subs_map))
@@ -478,7 +479,10 @@ def _child_main() -> int:
                 for source_kind, track_map in sources:
                     if not track_map:
                         continue
-                    matching_langs = select_best_language_key(list(track_map.keys()), req_lang)
+                    wanted = req_lang
+                    if source_kind == "caption_auto" and req_lang == "auto":
+                        wanted = str(info.get("language") or "auto")  # the others are dubbings or translations
+                    matching_langs = select_best_language_key(list(track_map.keys()), wanted)
                     for lang_key in matching_langs[:2]:
                         formats = track_map.get(lang_key) or []
                         if not isinstance(formats, list):
@@ -507,11 +511,14 @@ def _child_main() -> int:
                                 )
                                 break  # one downloaded format per (source_kind, lang_key)
                             except Exception:
+                                refused += 1
                                 continue
 
                 reason = ""
                 if not candidates:
-                    if not subs_map and not auto_map:
+                    if refused:
+                        reason = "A legenda existe, mas o site não a entregou agora."
+                    elif not subs_map and not auto_map:
                         reason = "O vídeo não possui legendas disponíveis."
                     elif allow_author and not allow_auto and not subs_map:
                         reason = "O vídeo não possui legenda publicada pelo autor."
@@ -521,6 +528,8 @@ def _child_main() -> int:
                     "info": _sanitize_info_dict(info),
                     "candidates": candidates,
                     "reason": reason,
+                    # Any track of the allowed kinds, in any language. The chat replay is not a caption.
+                    "tracks": any(key != "live_chat" for _, track_map in sources for key in track_map),
                 }
 
         retry_without_cookies = bool(req.get("retry_without_cookies", True))

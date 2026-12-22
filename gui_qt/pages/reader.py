@@ -7,17 +7,18 @@ from pathlib import Path
 from PySide6.QtCore import QStandardPaths, Qt, QUrl
 from PySide6.QtGui import QColor, QDesktopServices, QShortcut, QTextCharFormat, QTextCursor
 from PySide6.QtWidgets import (
-    QApplication, QDialogButtonBox, QFileDialog, QHBoxLayout, QLineEdit, QMenu, QMessageBox, QPlainTextEdit,
-    QSizePolicy, QTextEdit, QVBoxLayout, QWidget,
+    QApplication, QDialogButtonBox, QFileDialog, QHBoxLayout, QMenu, QMessageBox, QPlainTextEdit, QSizePolicy,
+    QTextEdit, QVBoxLayout, QWidget,
 )
 
-from app import files, library
-from gui_qt.models.library import number
+from app import captions, files, library
+from gui_qt.models.library import SOURCES, number, source_name
 from gui_qt.widgets.controls import Choice, SearchField, plain_label, push_button
+from gui_qt.widgets.reader_header import Header, ReadingText, Sources
 
 MODES = ("Original", "Aprimorada", "Estudo")
-SOURCES = {"whisper": "Whisper", "caption_author": "Legenda publicada", "caption_auto": "Legenda automática"}
 MEDIA = {"audio_path": "áudio", "video_path": "vídeo"}
+FETCH = {"caption_author": "Buscar legenda do autor", "caption_auto": "Buscar legenda automática"}
 MARKED = 1000  # ocorrências realçadas ao mesmo tempo, em volta da atual
 
 
@@ -39,6 +40,8 @@ def _read(tid, group):
     for mode in MODES:
         text, segments, actual = library.select_transcription_view(detail, mode)
         if mode == actual and (mode == "Original" or text.strip()):
+            if mode == "Original" and segments and detail.get("source_kind") in FETCH and "\n" not in text.strip():
+                text = captions.paragraphs(segments)
             # O Estudo é um texto próprio: os tempos que o acompanham são das falas da Aprimorada.
             views[mode] = (text, len(text.split()), None if mode == "Estudo" else segments)
     group = detail.get("comparison_group")
@@ -73,7 +76,7 @@ def _free(impacts):
 
 
 def _impact_text(impact):
-    return (f"Transcrição nº {impact['transcription_id']} ({SOURCES.get(impact['source_kind'], impact['source_kind'])})\n"
+    return (f"Transcrição nº {impact['transcription_id']} ({source_name(impact['source_kind'])})\n"
             f"Revisões: {impact['revisions']} · conversas: {impact['chat_sessions']} · "
             f"mensagens: {impact['chat_messages']} · traduções: {impact['translations']}")
 
@@ -108,7 +111,11 @@ class Reader(QWidget):
         self.media = {}
         self.wanted = self.reading = None
         self.busy = False
+        self.url = ""
+        self.fetching = None  # (origem, pedido) da legenda sendo buscada
+        self._absent = set()  # (link, origem) que o site disse não ter
         self._group = self._focus = None
+        self._refocus = False  # a troca de origem partiu do teclado ou do clique no botão
         self._folded = ""
         self._found = []
         self._at = 0
@@ -126,8 +133,7 @@ class Reader(QWidget):
                 if widget is None:
                     row.addStretch()
                 else:
-                    row.addWidget(widget, 1 if isinstance(widget, QLineEdit) and widget is not self.find else 0)
-            layout.addLayout(row)
+                    row.addWidget(widget)
             return row
 
         self.back = push_button("Voltar", self.page.show_list, "Voltar à biblioteca")
@@ -140,43 +146,34 @@ class Reader(QWidget):
         self.delete = push_button("Excluir", self.confirm_delete, "Excluir transcrição. A mídia é mantida")
         self.delete.setObjectName("remove")
         self.find = SearchField()
-        line(self.back, None, self.talk, self.review, self.copy, self.export, self.used, self.delete)
+        layout.addLayout(line(self.back, None, self.talk, self.review, self.copy, self.export, self.used, self.delete))
 
-        self.title = plain_label(name="previewTitle", wrap=True)
+        side = QVBoxLayout()
+        side.setSpacing(4)
+        self.title = plain_label(name="readerTitle", wrap=True)
         self.title.setMaximumHeight(64)
-        layout.addWidget(self.title)
         self.channel = plain_label()
         self.revision = plain_label(name="totals", wrap=True)
-        layout.addWidget(self.channel)
-        layout.addWidget(self.revision)
-
-        self.link = QLineEdit()
-        self.link.setReadOnly(True)
-        self.link.setAccessibleName("Link da mídia")
         self.url_button = push_button("Abrir link", self.open_url)
         self.copy_link = push_button("Copiar link", self.copy_url)
-        self.audio = push_button("Abrir áudio", lambda: self.open_media("audio_path"))
-        self.video = push_button("Abrir vídeo", lambda: self.open_media("video_path"))
-        self.folder = push_button("Abrir pasta", self.open_folder)
+        self.audio = push_button("Áudio", lambda: self.open_media("audio_path"), "Abrir áudio")
+        self.video = push_button("Vídeo", lambda: self.open_media("video_path"), "Abrir vídeo")
+        self.folder = push_button("Pasta", self.open_folder, "Abrir pasta")
         self.more = push_button("Mais ▾", self._more_menu, "Transcrever de novo, converter e apagar mídia")
-        line(self.link, self.url_button, self.copy_link, self.audio, self.video, self.folder, self.more)
+        side.addStretch()
+        for label in (self.title, self.channel, self.revision):
+            side.addWidget(label)
+        side.addStretch()
+        side.addLayout(line(self.url_button, self.copy_link, self.audio, self.video, self.folder, self.more, None))
+        self.header = Header(side)
+        layout.addWidget(self.header)
 
-        self.comparison = QWidget()
-        row = QHBoxLayout(self.comparison)
-        row.setContentsMargins(0, 0, 0, 0)
-        row.setSpacing(7)
-        self.version = Choice()
-        self.version.setMinimumHeight(36)
-        self.version.setAccessibleName("Versão do texto")
-        self.version.setToolTip("Versões guardadas desta mídia")
-        self.version.activated.connect(self._choose_version)
-        self.activate = push_button("Usar esta versão", self.ask_activate)
-        self.standing = plain_label(wrap=True)
-        row.addWidget(self.version)
-        row.addWidget(self.activate)
-        row.addWidget(self.standing, 1)
-        layout.addWidget(self.comparison)
-        self.comparison.hide()
+        self.sources = Sources()
+        self.sources.setAccessibleName("Origem do texto")
+        self.sources.chosen.connect(self._choose_source)
+        self.activate = push_button("Usar esta", lambda: self.ask_activate(), "Usar esta versão na busca, no chat e na memória")
+        self.side = push_button("Comparar", self._compare, "Comparar lado a lado, com as diferenças marcadas")
+        layout.addLayout(line(self.sources, None, self.side, self.activate))
 
         self.mode = Choice()
         self.mode.addItems(MODES)
@@ -197,16 +194,16 @@ class Reader(QWidget):
         self.count.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         self.previous = push_button("↑", lambda: self.step(True), "Ocorrência anterior (Shift+F3)")
         self.next = push_button("↓", lambda: self.step(False), "Próxima ocorrência (F3)")
-        line(self.mode, None, self.count, self.find, self.previous, self.next)
+        layout.addLayout(line(self.mode, None, self.count, self.find, self.previous, self.next))
 
-        self.text = QPlainTextEdit()
+        self.text = ReadingText()
         self.text.setObjectName("reading")
         self.text.setReadOnly(True)
         # Sem isto, um campo só de leitura não mostra o cursor nem anda com as setas.
         self.text.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse
                                           | Qt.TextInteractionFlag.TextSelectableByKeyboard)
         self.text.setAccessibleName("Texto da transcrição")
-        self.text.document().setDocumentMargin(12)
+        self.text.document().setDocumentMargin(16)
         layout.addWidget(self.text, 1)
         self.retry = push_button("Tentar de novo", self._read)
         layout.addWidget(self.retry, alignment=Qt.AlignmentFlag.AlignHCenter)
@@ -215,6 +212,7 @@ class Reader(QWidget):
             QShortcut(keys, self, run, context=Qt.ShortcutContext.WidgetWithChildrenShortcut)
 
     def restyle(self, dark):
+        self.header.restyle(dark)
         self._marks = (("#5a4a12", "#ffffff", "#ffd54f", "#1d1a10") if dark else
                        ("#ffe58a", "#142931", "#b45309", "#ffffff"))
         self._mark()
@@ -222,23 +220,30 @@ class Reader(QWidget):
     # Leitura
 
     def open(self, tid):
+        self._stop_fetch()
+        self._refocus = any(button.hasFocus() for button in self.sources.buttons.values())
         self.wanted = tid
         self._read()
 
     def close_item(self):
+        self._stop_fetch()
         self.wanted = self.detail = self._group = None
         self.views, self.versions, self.media = {}, [], {}
         self.find.clear()
+        self.header.show_item(None)
         self._show_text("")
 
     def _read(self):
         self.detail = None
         self.views = {}
         self.title.setText("Carregando…")
-        for field in (self.channel, self.link, self.revision):
-            field.clear()
+        self.url = ""
+        self.channel.clear()
+        self.revision.clear()
         self._show_text("")
-        self.comparison.hide()
+        self.sources.show_entries([])
+        self.side.hide()
+        self.activate.hide()
         self.retry.hide()
         self.set_busy(False)
         if self.reading or self.wanted is None:
@@ -268,8 +273,9 @@ class Reader(QWidget):
         self._group = detail.get("comparison_group")
         self.title.setText(detail.get("video_title") or "Sem título")
         self.channel.setText(detail.get("channel") or "Sem canal")
-        self.link.setText(detail.get("video_url") or "")
-        self.link.setCursorPosition(0)
+        self.url = detail.get("video_url") or ""
+        self.header.show_item({
+            "id": tid, "video_id": detail.get("video_id"), "duration_seconds": detail.get("duration")})
         self.page.model.update_item(
             tid, title=detail.get("video_title"), channel=detail.get("channel"),
             is_used=bool(detail.get("is_used")),
@@ -280,27 +286,102 @@ class Reader(QWidget):
         self.mode.setCurrentIndex(1 if "Aprimorada" in self.views else 0)
         self.mode.blockSignals(False)
         self._memory = memory["label"] if memory.get("updating") or memory.get("failed") else ""
-        self._show_versions()
+        self._show_sources()
         self._render_text()
         self._used_label()
         self.set_busy(False)
+        if self._refocus and tid in self.sources.buttons:
+            self.sources.buttons[tid].setFocus()
+        self._refocus = False
 
-    def _show_versions(self):
-        self.comparison.setVisible(len(self.versions) > 1)
-        self.version.clear()
-        for item in self.versions:
-            name = f"{SOURCES.get(item['source_kind'], item['source_kind'])} · nº {item['id']}"
-            self.version.addItem(name + (" · ativa" if item["is_effective"] else ""), item["id"])
-        self.version.setCurrentIndex(self.version.findData(self.detail["id"]))
-        active = bool(self.detail["is_effective"])
-        self.activate.setVisible(not active)
-        self.standing.setText("Versão ativa: é a que a busca, o chat e a memória usam." if active else
-                              "A busca, o chat e a memória usam a outra versão.")
+    # Origem do texto
 
-    def _choose_version(self, _):
-        tid = self.version.currentData()
-        if self.detail and tid != self.detail["id"]:
-            self.open(tid)
+    def _show_sources(self):
+        """As versões guardadas e, para vídeos da internet, as que ainda podem ser buscadas."""
+        stored = self.versions or [self.detail]
+        remote = self._url() is not None
+        busy = self.fetching and self.fetching[0]
+        entries = []
+        for kind, name in SOURCES.items():
+            same = sorted((item for item in stored if (item["source_kind"] or "whisper") == kind), key=lambda i: i["id"])
+            for item in same:
+                text = name + (f" nº {item['id']}" if len(same) > 1 else "")
+                used = item["is_effective"] and len(stored) > 1
+                entries.append((item["id"], text + (" · em uso" if used else ""),
+                                "A busca, o chat e a memória usam esta versão" if item["is_effective"] else
+                                "Guardada com este vídeo. A busca, o chat e a memória usam outra versão",
+                                item["id"] == self.detail["id"], not busy))
+            if same or not remote:
+                continue
+            if kind == "whisper":
+                entries.append((kind, "Transcrever com Whisper",
+                                "Pôr o vídeo na fila. O resultado fica como outro item da Biblioteca", False, not busy))
+            elif (self.url, kind) in self._absent:
+                entries.append((kind, f"Sem {name.lower()}", "O vídeo não tem esta legenda", False, False))
+            elif kind == busy:
+                entries.append((kind, "Cancelar busca", "Parar de buscar a legenda", False, True))
+            else:
+                entries.append((kind, FETCH[kind], "Buscar no site e guardar com este vídeo, sem transcrever de novo",
+                                False, not busy))
+        self.sources.show_entries(entries if len(entries) > 1 else [])
+        self.side.setVisible(len(stored) > 1)
+        self.activate.setVisible(not self.detail["is_effective"])
+
+    def _choose_source(self, key):
+        if not self.detail or self.busy:
+            return
+        if self.fetching:
+            self._stop_fetch()
+            self._show_sources()
+            self.set_busy(False)
+        elif key == "whisper":
+            self.transcribe_again()
+        elif key in FETCH:
+            self._fetch(key)
+        elif key != self.detail["id"]:
+            self.open(key)
+
+    def _stop_fetch(self):
+        if self.fetching:
+            self.fetching[1].cancel()
+            self.fetching = None
+
+    def _fetch(self, kind):
+        tid = self.detail["id"]
+        request = self.bridge.submit(
+            self, lambda stop, _: captions.add_caption_version(tid, kind, cancel_check=stop.is_set))
+        self.fetching = kind, request
+        request.result.connect(self._fetched)
+        request.error.connect(lambda exc: self._not_fetched(kind, exc))
+        self._show_sources()
+        self.set_busy(False)
+
+    def _fetched(self, found):
+        kind, _ = self.fetching
+        self.fetching = None
+        self._group = found["comparison_group"]
+        self.page.flash(f"{source_name(kind)} guardada. A busca e o chat continuam com a versão em uso.")
+        self.open(found["id"])
+
+    def _not_fetched(self, kind, exc):
+        self.fetching = None
+        if getattr(exc, "absent", False):
+            self._absent.add((self.url, kind))
+            self.page.flash(f"Este vídeo não tem {source_name(kind).lower()}.")
+        else:
+            self.page.flash(f"Não foi possível buscar a legenda. {exc}")
+        self._show_sources()
+        self.set_busy(False)
+
+    def _compare(self):
+        tid = self.detail["id"]
+        others = [item for item in self.versions if item["id"] != tid]
+        if not self.detail["is_effective"] or len(others) == 1:
+            self.page.show_compare(tid)
+            return
+        self._menu(self.side, "Comparar com", [
+            (f"Com {source_name(item['source_kind'])} nº {item['id']}",
+             lambda _=False, other=item["id"]: self.page.show_compare(tid, other), "") for item in others])
 
     def _render_text(self):
         if not self.detail:
@@ -311,8 +392,14 @@ class Reader(QWidget):
         if active:
             label = f"Revisão ativa nº {active['revision_number']} · {active.get('model') or '—'}"
         language = (self.detail.get("language_code") or "").upper()
+        kind = self.detail.get("source_kind") or "whisper"
+        heard = self.detail.get("source_language")
+        if kind == "caption_auto" and heard and not captions.language_matches(heard, language):
+            language += f", tradução automática de {captions.language_base(heard).upper()}"
+        model = Path(self.detail.get("model") or "").name if kind == "whisper" else ""
+        origin = f"Origem: {source_name(kind)}" + (f" ({model})" if model else "")
         self.revision.setText("   ·   ".join(part for part in (
-            f"{number(words)} palavras", language, self.detail.get("model"), label, self._memory) if part))
+            origin, f"{number(words)} palavras", language, label, self._memory) if part))
         self._show_text(text)
 
     def _show_text(self, text):
@@ -432,7 +519,7 @@ class Reader(QWidget):
     # Link e mídia
 
     def _url(self):
-        url = QUrl(self.link.text(), QUrl.ParsingMode.StrictMode)
+        url = QUrl(self.url, QUrl.ParsingMode.StrictMode)
         if url.isValid() and url.scheme() in ("http", "https") and url.host():
             return url
         return None
@@ -443,7 +530,7 @@ class Reader(QWidget):
             self.page.flash("Não foi possível abrir o link.")
 
     def copy_url(self):
-        QApplication.clipboard().setText(self.link.text())
+        QApplication.clipboard().setText(self.url)
         self.page.flash("Link copiado.")
 
     def _open_file(self, path):
@@ -525,13 +612,18 @@ class Reader(QWidget):
         self.busy = busy
         ready = bool(self.detail) and not busy
         self.back.setEnabled(not busy)
-        for button in (self.delete, self.mode, self.copy, self.export, self.more, self.version, self.activate,
-                       self.find, self.review, self.talk):
+        for button in (self.mode, self.copy, self.export, self.sources, self.find):
             button.setEnabled(ready)
+        # Durante a busca de uma legenda dá para ler, mas não para mudar a transcrição.
+        steady = ready and not self.fetching
+        for button in (self.delete, self.more, self.activate, self.side, self.review, self.talk):
+            button.setEnabled(steady)
         # Marcar como usada vale para o que a Biblioteca mostra.
-        self.used.setEnabled(ready and bool(self.detail["is_effective"]))
+        self.used.setEnabled(steady and bool(self.detail["is_effective"]))
         self.url_button.setEnabled(self._url() is not None and not busy)
-        self.copy_link.setEnabled(ready and bool(self.link.text()))
+        for button, name in ((self.url_button, "Abrir link"), (self.copy_link, "Copiar link")):
+            button.setToolTip(f"{name}: {self.url}" if self.url else name)
+        self.copy_link.setEnabled(ready and bool(self.url))
         for button, key in ((self.audio, "audio_path"), (self.video, "video_path")):
             name = MEDIA[key]
             button.setEnabled(ready and key in self.media)
@@ -580,18 +672,20 @@ class Reader(QWidget):
 
         self._action(mark, marked)
 
-    def ask_activate(self):
+    def ask_activate(self, tid=None):
+        """`tid`: outra versão do mesmo grupo, escolhida na comparação."""
+        tid = tid or self.detail["id"]
         active = next((item for item in self.versions if item["is_effective"]), None)
         if active and active["has_approved_revision"]:
             self._ask("Trocar a versão ativa?",
                       f"A versão ativa, nº {active['id']}, tem uma revisão aprovada. Ela continua guardada, mas a "
                       "busca, o chat e a memória passam a usar esta versão.",
-                      [("Usar esta versão", self._activate)])
+                      [("Usar esta versão", lambda: self._activate(tid))])
         else:
-            self._activate()
+            self._activate(tid)
 
-    def _activate(self):
-        tid, group, seen = self.detail["id"], self._group, self.versions
+    def _activate(self, tid):
+        group, seen = self._group, self.versions
 
         def switch(*_):
             if library.list_video_versions(comparison_group=group) != seen:

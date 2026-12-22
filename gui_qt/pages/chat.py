@@ -10,8 +10,8 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import QHBoxLayout, QPlainTextEdit, QTextEdit, QVBoxLayout, QWidget
 
 from app import chat
+from gui_qt.models.library import source_name
 from gui_qt.pages.history import local_moment
-from gui_qt.pages.reader import SOURCES
 from gui_qt.widgets.controls import Choice, plain_label, push_button
 from gui_qt.widgets.page import CardPage
 
@@ -308,7 +308,7 @@ class Chat(QWidget):
         for item in sessions:
             name = f"{item['title']} · {local_moment(item['created_at'])}"
             if len(self.data["ids"]) > 1:
-                name += f" · {SOURCES.get(item['source_kind'], item['source_kind'])} nº {item['transcription_id']}"
+                name += f" · {source_name(item['source_kind'])} nº {item['transcription_id']}"
             self.history.addItem(name, item["id"])
         self.history.setCurrentIndex(0 if chosen is None else next(
             i for i in range(self.history.count()) if self.history.itemData(i) == chosen))

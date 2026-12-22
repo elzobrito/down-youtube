@@ -2,7 +2,7 @@
 
 from PySide6.QtCore import QLine, QRect, QSize, Qt, Signal
 from PySide6.QtGui import (
-    QBrush, QColor, QLinearGradient, QPainter, QPen, QPixmap, QTransform,
+    QBrush, QColor, QFontMetrics, QLinearGradient, QPainter, QPen, QPixmap, QTransform,
 )
 from PySide6.QtWidgets import QListView, QStyle, QStyledItemDelegate
 
@@ -92,7 +92,7 @@ class LibraryDelegate(QStyledItemDelegate):
         item = index.data(Qt.ItemDataRole.UserRole)
         if not item:
             return
-        title, channel, words, date, clock, lang, used = describe(item)
+        title, channel, words, date, clock, lang, used, source = describe(item)
         dark = self.dark
         text = QColor("#f4fbfc" if dark else "#142931")
         accent = QColor("#64e7c5" if dark else "#006a55")
@@ -124,11 +124,15 @@ class LibraryDelegate(QStyledItemDelegate):
         if cards:
             cover = r.adjusted(0, 0, 0, -71)
             draw_cover(painter, cover, item, self.cover_provider, self.covers)
-            badge = QRect(cover.right()-72, cover.bottom()-27, 66, 22)
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QColor("#10202e"))
-            painter.drawRoundedRect(badge, 6, 6)
-            label(badge, clock, QColor("white"), 12, True, Qt.AlignmentFlag.AlignCenter)
+            font.setPixelSize(12)
+            font.setBold(True)
+            wide = QFontMetrics(font).horizontalAdvance(source) + 14
+            for badge, value in ((QRect(cover.right()-72, cover.bottom()-27, 66, 22), clock),
+                                 (QRect(cover.x()+6, cover.bottom()-27, min(wide, cover.width()-90), 22), source)):
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(QColor("#10202e"))
+                painter.drawRoundedRect(badge, 6, 6)
+                label(badge, value, QColor("white"), 12, True, Qt.AlignmentFlag.AlignCenter)
             x, y, w = r.x()+3, cover.bottom()+6, r.width()-6
             label(QRect(x, y, w, 22), title, text, 15, True)
             label(QRect(x, y+23, w-42, 20), channel, muted)
@@ -142,9 +146,12 @@ class LibraryDelegate(QStyledItemDelegate):
             label(QRect(x, y, w-100, 23), title, text, 15, True)
             label(QRect(x+w-96, y, 96, 23), used,
                   accent if item.get("is_used") else muted, 13, True, Qt.AlignmentFlag.AlignRight)
-            label(QRect(x, y+23, w-335, 21), channel, muted)
-            label(QRect(x+w-335, y+23, 335, 21), f"{words}   ·   {date}   ·   {clock}   ·   {lang}",
-                  muted, 12, False, Qt.AlignmentFlag.AlignRight)
+            facts = f"{source}   ·   {words}   ·   {date}   ·   {clock}   ·   {lang}"
+            font.setPixelSize(12)
+            font.setBold(False)
+            wide = min(w-100, QFontMetrics(font).horizontalAdvance(facts) + 4)
+            label(QRect(x, y+23, w-wide-14, 21), channel, muted)
+            label(QRect(x+w-wide, y+23, wide, 21), facts, muted, 12, False, Qt.AlignmentFlag.AlignRight)
         painter.restore()
 
 
