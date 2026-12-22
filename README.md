@@ -28,6 +28,12 @@ Window / desktop icon: [`assets/icon.svg`](assets/icon.svg) (+ PNG exports).
 ![License](https://img.shields.io/badge/License-MIT-green.svg)
 ![Platform](https://img.shields.io/badge/Platform-Linux-lightgrey.svg)
 
+![Biblioteca: transcriptions as cards with cover, duration, language and text source](docs/images/library.png)
+
+![Reader: video cover, choice between Whisper and YouTube captions, and the transcription](docs/images/reader.png)
+
+The interface is in Portuguese. The videos shown are made-up examples.
+
 In one line:
 
 ```text
